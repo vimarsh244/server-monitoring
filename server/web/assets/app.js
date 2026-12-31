@@ -1608,30 +1608,21 @@ function insecureOriginNote() {
 }
 
 // The install command never embeds the key: the installer prompts for it on
-// the terminal, keeping it out of shell history and process arguments.
-function installCommand(tab) {
+// the terminal, keeping it out of shell history and process arguments. It is
+// the same command on Linux and Termux, and installs per-user without sudo.
+function installCommand() {
   const origin = window.location.origin;
-  if (tab === 'server') return `curl -fsSL ${origin}/install.sh | sudo sh -s -- ${origin}`;
   return `curl -fsSL ${origin}/install.sh | sh -s -- ${origin}`;
 }
 
-function osTabsHTML(tab) {
-  const isServer = tab === 'server';
-  return `<div class="os-tabs" role="tablist" aria-label="Operating system">
-    <button type="button" class="os-tab${isServer ? ' active' : ''}" data-action="install-tab" data-tab="server" role="tab" aria-selected="${isServer}">${icon('terminal', 'icon-xs')} Linux server</button>
-    <button type="button" class="os-tab${!isServer ? ' active' : ''}" data-action="install-tab" data-tab="termux" role="tab" aria-selected="${!isServer}">${icon('smartphone', 'icon-xs')} Android · Termux</button>
-  </div>`;
-}
-
 function openAddDeviceModal() {
-  state.addModal = { mode: 'form', tab: 'server', name: '', key: '', deviceId: '', error: '', busy: false };
+  state.addModal = { mode: 'form', name: '', key: '', deviceId: '', error: '', busy: false };
   renderAddDeviceModal();
 }
 
 function renderAddDeviceModal() {
   const m = state.addModal;
   if (!m) return;
-  const isServer = m.tab === 'server';
 
   if (m.mode === 'form') {
     openModal(`
@@ -1646,10 +1637,9 @@ function renderAddDeviceModal() {
       <form id="add-device-form" novalidate>
         <div class="modal-field">
           <label for="add-name">Machine name</label>
-          <div class="input-wrap"><input id="add-name" data-autofocus type="text" maxlength="48" value="${esc(m.name)}" placeholder="${isServer ? 'my-server' : 'my-phone'}" autocomplete="off" spellcheck="false"></div>
+          <div class="input-wrap"><input id="add-name" data-autofocus type="text" maxlength="48" value="${esc(m.name)}" placeholder="my-server" autocomplete="off" spellcheck="false"></div>
         </div>
         <p class="field-hint">Name shown on the dashboard. Letters, numbers, spaces, dots, dashes and underscores are allowed.</p>
-        ${osTabsHTML(m.tab)}
         <p class="field-error${m.error ? ' show' : ''}" id="add-error">${esc(m.error || '')}</p>
         <div class="modal-foot">
           <button type="button" class="btn btn-secondary btn-sm" data-action="close-modal">Cancel</button>
@@ -1660,7 +1650,6 @@ function renderAddDeviceModal() {
     return;
   }
 
-  const binary = isServer ? 'vitals-agent-linux-amd64' : 'vitals-agent-linux-arm64';
   openModal(`
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="add-title">
     <div class="modal-head">
@@ -1678,10 +1667,9 @@ function renderAddDeviceModal() {
       </div>
       <p class="field-hint">Unique to this machine. Only its hash is stored on the hub, and it works once for enrollment before expiring. If you close this dialog without using it, generate a new install command from the machine page.</p>
     </div>
-    ${osTabsHTML(m.tab)}
     <div class="code-wrap">
       <div class="code-head">
-        <span>${isServer ? 'Linux server · systemd service' : 'Android · Termux user install'}</span>
+        <span>Linux · no sudo needed</span>
         <button type="button" class="copy-btn" id="copy-install" data-action="copy-install">${icon('copy', 'icon-xs')}<span>Copy command</span></button>
       </div>
       <pre class="code-block" id="install-command"></pre>
@@ -1694,7 +1682,6 @@ function renderAddDeviceModal() {
     <div class="modal-note">${icon('info', 'icon-sm')}<span id="install-hint"></span></div>
     ${insecureOriginNote()}
     <div class="modal-foot">
-      <span class="spacer"><a class="btn btn-ghost btn-sm" href="/agent/${binary}" download>${icon('download', 'icon-xs')} Download binary instead</a></span>
       <button type="button" class="btn btn-secondary btn-sm" data-action="close-modal">Done</button>
     </div>
   </div>`);
@@ -1706,12 +1693,10 @@ function updateInstallModal() {
   if (!m || m.mode !== 'command') return;
   const el = document.getElementById('install-command');
   if (!el) return;
-  el.textContent = installCommand(m.tab);
+  el.textContent = installCommand();
   const hint = document.getElementById('install-hint');
   if (hint) {
-    hint.textContent = m.tab === 'server'
-      ? 'On a Linux server with systemd, the installer creates a dedicated vitals user, enables the service and starts the agent. Run it from an account with sudo, and paste the enrollment key when prompted.'
-      : 'In Termux, the installer puts the binary in ~/.local/bin and prints the command to start it. Paste the enrollment key when prompted. For 24/7 reporting, use termux-services and disable battery optimisation for Termux.';
+    hint.textContent = 'Installs for your user under ~/.local/bin — no sudo needed — and starts the agent (systemd user service when available, otherwise in the background). Paste the enrollment key when prompted.';
   }
   const copyBtn = document.getElementById('copy-install');
   if (copyBtn) {
@@ -1775,10 +1760,9 @@ async function submitAddDevice(form) {
 async function generateInstallCommand(deviceId) {
   const id = deviceId || (state.deviceData && state.deviceData.device.id);
   if (!id) return;
-  const tab = (state.addModal && state.addModal.tab) || 'server';
   try {
     const resp = await api(`/api/devices/${encodeURIComponent(id)}/install-key`, { method: 'POST', body: {} });
-    state.addModal = { mode: 'command', tab, name: resp.device.name, key: resp.install_key, deviceId: resp.device.id, error: '', busy: false };
+    state.addModal = { mode: 'command', name: resp.device.name, key: resp.install_key, deviceId: resp.device.id, error: '', busy: false };
     if (state.deviceData && state.deviceData.device.id === resp.device.id) {
       state.deviceData.device = resp.device;
       if (resp.settings) state.deviceData.settings = resp.settings;
@@ -2192,20 +2176,6 @@ document.addEventListener('click', async (ev) => {
       el.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
       el.setAttribute('title', show ? 'Hide password' : 'Show password');
       input.focus();
-      break;
-    }
-    case 'install-tab': {
-      const m = state.addModal;
-      if (!m) break;
-      const tab = el.dataset.tab === 'termux' ? 'termux' : 'server';
-      if (tab === m.tab) break;
-      if (m.mode === 'form') {
-        const input = document.getElementById('add-name');
-        if (input) m.name = input.value;
-        m.error = '';
-      }
-      m.tab = tab;
-      renderAddDeviceModal();
       break;
     }
     case 'copy-install': {

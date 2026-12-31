@@ -1,17 +1,22 @@
 #!/bin/sh
-# Vitals agent installer.
+# Vitals agent installer for Linux (including Termux). No sudo needed.
 #
-# Linux server (root + systemd). The installer asks for the machine's
-# one-time enrollment key; paste it when prompted:
-#   curl -fsSL https://monitor.example.com/install.sh | sudo sh -s -- https://monitor.example.com
-#
-# Android / Termux (or any machine without root):
+# The installer asks for the machine's one-time enrollment key; paste it when
+# prompted:
 #   curl -fsSL https://monitor.example.com/install.sh | sh -s -- https://monitor.example.com
+#
+# It installs under your own account (~/.local/bin, ~/.config/vitals,
+# ~/.local/state/vitals) and starts the agent as a user service when a systemd
+# user manager is available, otherwise in the background.
+#
+# Optional system-wide install: run the same command with sudo on a systemd
+# host. It installs /usr/local/bin/vitals-agent, /etc/vitals/agent.conf and a
+# systemd unit that runs as the unprivileged 'vitals' user.
 #
 # Non-interactive / automation (key supplied through the environment; it will
 # be visible to processes and shell history on this machine):
 #   curl -fsSL https://monitor.example.com/install.sh | \
-#     sudo env VITALS_KEY='<one-time key>' sh -s -- https://monitor.example.com
+#     env VITALS_KEY='<one-time key>' sh -s -- https://monitor.example.com
 set -eu
 
 HUB_URL="${1:-${VITALS_URL:-}}"
@@ -20,6 +25,13 @@ NAME="${VITALS_NAME:-$(hostname 2>/dev/null || uname -n)}"
 
 say() { printf '%s\n' "$*"; }
 fail() { printf 'vitals installer: %s\n' "$*" >&2; exit 1; }
+unit_quote() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')"; }
+
+# Resolve HOME even if the calling environment omitted it (e.g. some sudo or
+# minimal container shells).
+if [ -z "${HOME:-}" ]; then
+  HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+fi
 
 [ -n "$HUB_URL" ] || fail "hub URL is required: pass it after 'sh -s --', e.g. sh -s -- https://monitor.example.com"
 case "$HUB_URL" in
@@ -93,7 +105,29 @@ esac
 BIN_NAME="vitals-agent-linux-$ARCH"
 DOWNLOAD_URL="$HUB_URL/agent/$BIN_NAME"
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vitals-install.XXXXXX")"
+# Download into a writable temp directory. Prefer the user's cache directory:
+# /tmp is often a small tmpfs that can be full or mounted noexec, and a failed
+# write there surfaces as curl exit 23 "Failure writing output to destination".
+choose_tmp_dir() {
+  for tmp_base in \
+    "${VITALS_TMPDIR:-}" \
+    "${XDG_CACHE_HOME:-${HOME:-/nonexistent}/.cache}/vitals" \
+    "${TMPDIR:-/tmp}" \
+    /var/tmp; do
+    [ -n "$tmp_base" ] || continue
+    mkdir -p "$tmp_base" 2>/dev/null || continue
+    tmp_candidate="$(mktemp -d "$tmp_base/vitals-install.XXXXXX" 2>/dev/null)" || continue
+    if printf 'vitals\n' > "$tmp_candidate/.write-test" 2>/dev/null; then
+      rm -f "$tmp_candidate/.write-test"
+      TMP_DIR="$tmp_candidate"
+      return 0
+    fi
+    rm -rf "$tmp_candidate" 2>/dev/null || true
+  done
+  return 1
+}
+TMP_DIR=""
+choose_tmp_dir || fail "could not create a writable temporary directory with free space (set VITALS_TMPDIR to a writable path)"
 cleanup() { rm -rf "$TMP_DIR"; }
 trap cleanup EXIT HUP INT TERM
 
@@ -108,7 +142,7 @@ download() {
 }
 
 say "Downloading $BIN_NAME ..."
-download "$DOWNLOAD_URL" "$TMP_DIR/vitals-agent" || fail "could not download $DOWNLOAD_URL"
+download "$DOWNLOAD_URL" "$TMP_DIR/vitals-agent" || fail "could not download $DOWNLOAD_URL into $TMP_DIR (set VITALS_TMPDIR to a writable directory with ~10 MB free)"
 [ -s "$TMP_DIR/vitals-agent" ] || fail "downloaded agent binary is empty"
 
 # Verify the download against the SHA-256 manifest served by the hub. This
@@ -144,12 +178,10 @@ if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
   HAS_SYSTEMD=1
 fi
 
-if [ "$IS_ROOT" = "1" ] && [ "$HAS_SYSTEMD" = "0" ] && [ "${VITALS_USER_INSTALL:-0}" != "1" ]; then
-  fail "running as root requires systemd for the system-wide install. Run this installer as a normal user for a per-user install, or set VITALS_USER_INSTALL=1 to install under /root."
-fi
-
 # ---------------------------------------------------------------------------
-# System-wide install: root + systemd (normal Linux servers)
+# Optional system-wide install: only when run as root on a systemd host.
+# Normal users, and root in containers/Termux/minimal systems without systemd,
+# fall through to the per-user install below without needing sudo or env vars.
 # ---------------------------------------------------------------------------
 if [ "$IS_ROOT" = "1" ] && [ "$HAS_SYSTEMD" = "1" ] && [ "${VITALS_USER_INSTALL:-0}" != "1" ]; then
   BIN_PATH=/usr/local/bin/vitals-agent
@@ -187,7 +219,12 @@ if [ "$IS_ROOT" = "1" ] && [ "$HAS_SYSTEMD" = "1" ] && [ "${VITALS_USER_INSTALL:
   chmod 0750 "$CONF_DIR"
   chown vitals:vitals "$STATE_DIR"
   chmod 0700 "$STATE_DIR"
-  install -m 0755 -o root -g root "$TMP_DIR/vitals-agent" "$BIN_PATH" 2>/dev/null || { cp "$TMP_DIR/vitals-agent" "$BIN_PATH" && chown root:root "$BIN_PATH" && chmod 0755 "$BIN_PATH"; }
+  STAGED_BIN="/usr/local/bin/.vitals-agent.new.$$"
+  install -m 0755 -o root -g root "$TMP_DIR/vitals-agent" "$STAGED_BIN" 2>/dev/null \
+    || { cp "$TMP_DIR/vitals-agent" "$STAGED_BIN" && chown root:root "$STAGED_BIN" && chmod 0755 "$STAGED_BIN"; } \
+    || { rm -f "$STAGED_BIN"; fail "could not write $STAGED_BIN"; }
+  # Replace atomically so a running service's executable is never overwritten.
+  mv -f "$STAGED_BIN" "$BIN_PATH" || { rm -f "$STAGED_BIN"; fail "could not install $BIN_PATH"; }
   # Smoke-test from the installed path (works even when /tmp is mounted noexec).
   "$BIN_PATH" --version >/dev/null 2>&1 || fail "the installed agent cannot run on this machine"
 
@@ -264,46 +301,175 @@ UNIT
 fi
 
 # ---------------------------------------------------------------------------
-# Per-user install: Termux and machines without root / systemd
+# Per-user install (default): no sudo, no systemd required. Works on normal
+# Linux accounts, root in containers/Termux, and Android/Termux itself.
 # ---------------------------------------------------------------------------
+[ -n "${HOME:-}" ] || fail "HOME is not set; cannot determine per-user install paths"
+RUN_USER="$(id -un 2>/dev/null || echo "${USER:-user}")"
 BIN_DIR="$HOME/.local/bin"
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/vitals"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/vitals"
 BIN_PATH="$BIN_DIR/vitals-agent"
 CONF_PATH="$CONF_DIR/agent.conf"
 STATE_PATH="$STATE_DIR/agent.json"
+PID_PATH="$STATE_DIR/agent.pid"
+LOG_PATH="$STATE_DIR/agent.log"
+
+stop_previous_background() {
+  [ -f "$PID_PATH" ] || return 0
+  old_pid="$(cat "$PID_PATH" 2>/dev/null || true)"
+  rm -f "$PID_PATH" 2>/dev/null || true
+  case "$old_pid" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  if [ -r "/proc/$old_pid/cmdline" ] && tr '\0' ' ' < "/proc/$old_pid/cmdline" 2>/dev/null | grep -Fq "$BIN_PATH"; then
+    kill "$old_pid" 2>/dev/null || true
+    sleep 1 2>/dev/null || true
+  fi
+}
 
 mkdir -p "$BIN_DIR" "$CONF_DIR" "$STATE_DIR"
 chmod 0700 "$CONF_DIR" "$STATE_DIR"
-cp "$TMP_DIR/vitals-agent" "$BIN_PATH"
-chmod 0755 "$BIN_PATH"
-"$BIN_PATH" --version >/dev/null 2>&1 || fail "the installed agent cannot run on this machine"
+stop_previous_background
+
+# Replace the binary atomically so an already-running agent is not overwritten
+# in place (Linux returns ETXTBSY for cp to a running executable).
+STAGED_BIN="$BIN_DIR/.vitals-agent.new.$$"
+( umask 077; cp "$TMP_DIR/vitals-agent" "$STAGED_BIN" ) || fail "could not write to $BIN_DIR"
+chmod 0755 "$STAGED_BIN"
+"$STAGED_BIN" --version >/dev/null 2>&1 || { rm -f "$STAGED_BIN"; fail "the agent binary cannot run from $BIN_DIR (is it mounted noexec?)"; }
+mv -f "$STAGED_BIN" "$BIN_PATH" || { rm -f "$STAGED_BIN"; fail "could not install $BIN_PATH"; }
 ( umask 077; printf 'VITALS_URL=%s\nVITALS_KEY=%s\nVITALS_NAME=%s\nVITALS_STATE=%s\n' \
-    "$HUB_URL" "$KEY" "$NAME" "$STATE_PATH" > "$CONF_PATH" )
+    "$HUB_URL" "$KEY" "$NAME" "$STATE_PATH" > "$CONF_PATH" ) || fail "could not write $CONF_PATH"
 chmod 0600 "$CONF_PATH"
 # Single-use enrollment: discard any previous device token so the agent
 # enrolls with the new key instead of retrying an old, revoked token.
 rm -f "$STATE_PATH"
 
-say ""
-say "vitals-agent is installed for $(id -un 2>/dev/null || echo this user)."
-say "  hub          : $HUB_URL"
-say "  binary       : $BIN_PATH"
-say "  config       : $CONF_PATH (mode 600)"
-say "  state        : $STATE_PATH (mode 600 after enrollment)"
-say ""
-say "Start it in the foreground:"
-say "  \"$BIN_PATH\" --config \"$CONF_PATH\""
-say ""
-say "To keep it running in the background:"
-if [ -n "${TERMUX_VERSION:-}" ] || [ -n "${PREFIX:-}" ]; then
-  say "  This looks like Termux. Install termux-services (pkg install termux-services),"
-  say "  then create \$PREFIX/var/service/vitals/run containing:"
-  say "    #!/data/data/com.termux/files/usr/bin/sh"
-  say "    exec \"$BIN_PATH\" --config \"$CONF_PATH\""
-  say "  make it executable and run: sv-enable vitals && sv up vitals"
-  say "  Disable Termux battery optimisation for reliable 24/7 reporting."
-else
-  say "  nohup \"$BIN_PATH\" --config \"$CONF_PATH\" >/dev/null 2>&1 &"
-  say "  (or add that command to a user-level systemd service or your init system of choice)"
+if [ "${VITALS_NO_START:-0}" = "1" ]; then
+  say ""
+  say "vitals-agent is installed for $RUN_USER (no sudo), but not started (VITALS_NO_START=1)."
+  say "  hub          : $HUB_URL"
+  say "  binary       : $BIN_PATH"
+  say "  config       : $CONF_PATH (mode 600)"
+  say "  state        : $STATE_PATH (mode 600 after enrollment)"
+  say ""
+  say "Start it with:"
+  say "  \"$BIN_PATH\" --config \"$CONF_PATH\""
+  exit 0
 fi
+
+# Prefer a systemd user service when the user manager is reachable. It gives
+# restart-on-failure and starts on boot (with lingering).
+USER_SYSTEMD=0
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+  if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -S "/run/user/$(id -u)/bus" ]; then
+    XDG_RUNTIME_DIR="/run/user/$(id -u)"
+    export XDG_RUNTIME_DIR
+  fi
+  if systemctl --user show-environment >/dev/null 2>&1; then
+    USER_SYSTEMD=1
+  fi
+fi
+
+if [ "$USER_SYSTEMD" = "1" ]; then
+  UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  UNIT_PATH="$UNIT_DIR/vitals-agent.service"
+  mkdir -p "$UNIT_DIR"
+  ( umask 022; cat > "$UNIT_PATH" <<EOF
+[Unit]
+Description=Vitals machine agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$(unit_quote "$BIN_PATH") --config $(unit_quote "$CONF_PATH")
+Restart=always
+RestartSec=10
+RestartPreventExitStatus=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
+EOF
+  ) || fail "could not write $UNIT_PATH"
+
+  systemctl --user daemon-reload || fail "could not reload systemd user units"
+  systemctl --user enable vitals-agent >/dev/null 2>&1 || true
+  systemctl --user restart vitals-agent || fail "could not start the user service. Check: systemctl --user status vitals-agent"
+
+  # Best-effort lingering: without it the user service stops when the last
+  # login session ends. On many systems a user may enable this for themselves.
+  LINGER=""
+  if command -v loginctl >/dev/null 2>&1; then
+    LINGER="$(loginctl show-user "$RUN_USER" -p Linger --value 2>/dev/null || true)"
+    if [ "$LINGER" != "yes" ]; then
+      loginctl --no-ask-password enable-linger "$RUN_USER" >/dev/null 2>&1 || true
+      LINGER="$(loginctl show-user "$RUN_USER" -p Linger --value 2>/dev/null || true)"
+    fi
+  fi
+
+  sleep 1
+  if systemctl --user is-active --quiet vitals-agent; then
+    say ""
+    say "vitals-agent is installed and running as $RUN_USER (no sudo)."
+    say "  hub          : $HUB_URL"
+    say "  binary       : $BIN_PATH"
+    say "  config       : $CONF_PATH (mode 600)"
+    say "  state        : $STATE_PATH (mode 600 after enrollment)"
+    say "  service      : systemd user service (vitals-agent.service)"
+    say ""
+    say "It should appear on your dashboard within a few seconds."
+    say "Logs: journalctl --user -u vitals-agent -f"
+    if [ "$LINGER" != "yes" ]; then
+      say "To keep it running after logout/reboot: loginctl enable-linger $RUN_USER"
+    fi
+    exit 0
+  fi
+
+  say ""
+  say "vitals-agent was installed, but its user service is not running yet."
+  say "Check the logs with: journalctl --user -u vitals-agent -n 50 --no-pager"
+  say "Common cause: an invalid or already-used enrollment key. Generate a new"
+  say "install command in the dashboard and run it again."
+  exit 1
+fi
+
+# No reachable systemd user manager (Termux, containers, minimal systems).
+# Start the agent now in the background and keep a pid/log under the state dir.
+# Ignoring SIGHUP in a subshell before exec survives the installer exiting, so
+# no nohup utility is required.
+( umask 077; : >> "$LOG_PATH" ) 2>/dev/null || true
+( trap '' HUP; exec "$BIN_PATH" --config "$CONF_PATH" ) </dev/null >>"$LOG_PATH" 2>&1 &
+AGENT_PID=$!
+( umask 077; printf '%s\n' "$AGENT_PID" > "$PID_PATH" ) 2>/dev/null || true
+sleep 1
+if kill -0 "$AGENT_PID" 2>/dev/null; then
+  say ""
+  say "vitals-agent is installed and running in the background as $RUN_USER (no sudo)."
+  say "  hub          : $HUB_URL"
+  say "  binary       : $BIN_PATH"
+  say "  config       : $CONF_PATH (mode 600)"
+  say "  state        : $STATE_PATH (mode 600 after enrollment)"
+  say "  pid          : $AGENT_PID"
+  say ""
+  say "It should appear on your dashboard within a few seconds."
+  say "Logs: tail -f \"$LOG_PATH\""
+  say "Stop it with: kill \"\$(cat \"$PID_PATH\")\""
+  if [ -n "${TERMUX_VERSION:-}" ] || [ -n "${PREFIX:-}" ]; then
+    say "Termux: disable battery optimisation and run termux-wake-lock for reliable 24/7 reporting."
+    say "To start on boot, use termux-services or Termux:Boot with the command above."
+  else
+    say "No user systemd manager was found, so the agent was started in the background."
+    say "It will not auto-start after a reboot; run this command again or add it to your init system."
+  fi
+  exit 0
+fi
+say ""
+say "vitals-agent was installed, but it exited right after starting."
+say "Recent log output:"
+tail -n 20 "$LOG_PATH" 2>/dev/null || true
+say "Common cause: an invalid or already-used enrollment key. Generate a new"
+say "install command in the dashboard and run it again."
+exit 1
