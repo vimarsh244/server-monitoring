@@ -3,16 +3,16 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
 	"os"
 	"runtime"
-	"sort"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 type cpuSample struct {
@@ -20,15 +20,38 @@ type cpuSample struct {
 	idle  uint64
 }
 
+// procCandidate is a process entry kept while scanning /proc. Names live in a
+// shared arena so only the top 5 processes allocate name strings.
+type procCandidate struct {
+	nameOff uint32
+	nameLen uint32
+	pid     int
+	cpu     float64
+	mem     int64
+}
+
 // Collector keeps tiny amount of deltas in memory between reports. Nothing
 // runs between reports except the sleep timer, and files are only read at
 // collection time.
+//
+// Scratch buffers below are reused across collections to avoid allocating per
+// process. Nothing in them aliases the returned Metrics: process names are
+// copied into fresh strings and the top lists are fresh slices.
 type Collector struct {
 	cores       int
 	pageSize    int64
+	procPath    string
 	prevCPU     cpuSample
 	prevProc    map[int]uint64
+	curProc     map[int]uint64
 	hasBaseline bool
+
+	buf        []byte
+	dirBuf     []byte
+	pathBuf    [40]byte
+	pids       []int
+	names      []byte
+	candidates []procCandidate
 }
 
 func newCollector() (*Collector, error) {
@@ -42,12 +65,63 @@ func newCollector() (*Collector, error) {
 	return &Collector{
 		cores:    cores,
 		pageSize: int64(os.Getpagesize()),
+		procPath: "/proc",
 		prevProc: map[int]uint64{},
+		curProc:  map[int]uint64{},
 	}, nil
 }
 
+func (c *Collector) ensureBuffers() {
+	if c.procPath == "" {
+		c.procPath = "/proc"
+	}
+	if c.cores < 1 {
+		c.cores = runtime.NumCPU()
+		if c.cores < 1 {
+			c.cores = 1
+		}
+	}
+	if c.pageSize <= 0 {
+		c.pageSize = int64(os.Getpagesize())
+	}
+	if cap(c.buf) == 0 {
+		c.buf = make([]byte, 0, 4096)
+	}
+	if len(c.dirBuf) == 0 {
+		c.dirBuf = make([]byte, 32*1024)
+	}
+	if c.pids == nil {
+		c.pids = make([]int, 0, 256)
+	}
+	if c.names == nil {
+		c.names = make([]byte, 0, 4096)
+	}
+	if c.candidates == nil {
+		c.candidates = make([]procCandidate, 0, 256)
+	}
+	if c.prevProc == nil {
+		c.prevProc = make(map[int]uint64)
+	}
+	if c.curProc == nil {
+		c.curProc = make(map[int]uint64)
+	}
+}
+
 func (c *Collector) Collect() (Metrics, error) {
-	nowCPU, err := readCPUTimes()
+	c.ensureBuffers()
+	// A directory fd lets every read below use openat relative to procPath,
+	// skipping two path components per process. If procPath cannot be opened
+	// as a directory (restricted proc mounts), fall back to absolute reads and
+	// empty process lists, matching the previous os.ReadDir behaviour.
+	dirfd, err := syscall.Open(c.procPath, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		dirfd = -1
+	}
+	if dirfd >= 0 {
+		defer syscall.Close(dirfd)
+	}
+
+	nowCPU, err := c.readCPUTimes(dirfd)
 	if err != nil {
 		return Metrics{}, err
 	}
@@ -55,14 +129,19 @@ func (c *Collector) Collect() (Metrics, error) {
 		// First run: take a 100 ms baseline so CPU numbers are real even for
 		// a one-shot report. The long-lived agent only takes this hit once.
 		baseCPU := nowCPU
-		baseProc := snapshotProcTicks()
+		clear(c.prevProc)
+		c.snapshotProcTicks(dirfd, c.prevProc)
 		time.Sleep(100 * time.Millisecond)
-		nowCPU, err = readCPUTimes()
+		nowCPU, err = c.readCPUTimes(dirfd)
 		if err != nil {
 			return Metrics{}, err
 		}
+		if dirfd >= 0 {
+			// snapshotProcTicks and collectProcesses both enumerate the
+			// directory; rewind between the two getdents passes.
+			_, _ = syscall.Seek(dirfd, 0, 0)
+		}
 		c.prevCPU = baseCPU
-		c.prevProc = baseProc
 		c.hasBaseline = true
 	}
 
@@ -80,7 +159,7 @@ func (c *Collector) Collect() (Metrics, error) {
 		cpuPct = float64(deltaTotal-deltaIdle) / float64(deltaTotal) * 100
 	}
 
-	memTotal, memAvail, err := readMeminfo()
+	memTotal, memAvail, err := c.readMeminfo(dirfd)
 	if err != nil {
 		return Metrics{}, err
 	}
@@ -103,17 +182,16 @@ func (c *Collector) Collect() (Metrics, error) {
 		diskPct = float64(diskUsed) / float64(denom) * 100
 	}
 
-	load1, err := readLoad1()
+	load1, err := c.readLoad1(dirfd)
 	if err != nil {
 		return Metrics{}, err
 	}
-	uptime, err := readUptime()
+	uptime, err := c.readUptime(dirfd)
 	if err != nil {
 		return Metrics{}, err
 	}
 
-	topCPU, topMem, current := collectProcesses(c.prevProc, deltaTotal, c.cores, c.pageSize)
-	c.prevProc = current
+	topCPU, topMem := c.collectProcesses(dirfd, deltaTotal)
 
 	return Metrics{
 		CPU:       round2(cpuPct),
@@ -131,31 +209,194 @@ func (c *Collector) Collect() (Metrics, error) {
 	}, nil
 }
 
-func readCPUTimes() (cpuSample, error) {
-	data, err := os.ReadFile("/proc/stat")
+// NUL-terminated relative paths for openat on the /proc directory fd.
+var (
+	procStatPath    = [5]byte{'s', 't', 'a', 't', 0}
+	procMeminfoPath = [8]byte{'m', 'e', 'm', 'i', 'n', 'f', 'o', 0}
+	procLoadavgPath = [8]byte{'l', 'o', 'a', 'd', 'a', 'v', 'g', 0}
+	procUptimePath  = [7]byte{'u', 'p', 't', 'i', 'm', 'e', 0}
+)
+
+// openatPath opens a NUL-terminated path relative to dirfd with a raw openat
+// syscall so neither the path nor the returned descriptor allocate.
+func openatPath(dirfd int, path []byte) (int, error) {
+	for {
+		r0, _, errno := syscall.RawSyscall6(syscall.SYS_OPENAT,
+			uintptr(dirfd), uintptr(unsafe.Pointer(&path[0])),
+			uintptr(syscall.O_RDONLY|syscall.O_CLOEXEC), 0, 0, 0)
+		if errno == syscall.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return -1, errno
+		}
+		return int(r0), nil
+	}
+}
+
+// readAllFD reads fd until EOF into buf, growing it only if needed. The
+// returned slice reuses buf's storage and is valid until the next read.
+func readAllFD(fd int, buf []byte) ([]byte, error) {
+	buf = buf[:0]
+	for {
+		if len(buf) == cap(buf) {
+			nb := make([]byte, len(buf), cap(buf)*2+512)
+			copy(nb, buf)
+			buf = nb
+		}
+		dst := buf[len(buf):cap(buf)]
+		r0, _, errno := syscall.RawSyscall(syscall.SYS_READ,
+			uintptr(fd), uintptr(unsafe.Pointer(&dst[0])), uintptr(len(dst)))
+		n := int(r0)
+		if n > 0 {
+			buf = buf[:len(buf)+n]
+		}
+		if errno != 0 {
+			if errno == syscall.EINTR {
+				continue
+			}
+			return buf, errno
+		}
+		if n == 0 {
+			return buf, nil
+		}
+	}
+}
+
+// readProcFile reads a small file from the proc directory into the shared
+// scratch buffer. The returned bytes are valid until the next read.
+func closeFD(fd int) {
+	_, _, _ = syscall.RawSyscall(syscall.SYS_CLOSE, uintptr(fd), 0, 0)
+}
+
+func (c *Collector) readProcFile(dirfd int, path []byte, name string) ([]byte, error) {
+	fd := -1
+	var err error
+	if dirfd >= 0 {
+		fd, err = openatPath(dirfd, path)
+	} else {
+		// Fallback for a proc directory that could not be opened as a
+		// directory: read the file by absolute path.
+		full := c.procPath + "/" + name
+		for {
+			fd, err = syscall.Open(full, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+			if err != syscall.EINTR {
+				break
+			}
+		}
+	}
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: c.procPath + "/" + name, Err: err}
+	}
+	data, rerr := readAllFD(fd, c.buf)
+	closeFD(fd)
+	c.buf = data[:0]
+	if rerr != nil {
+		return nil, &os.PathError{Op: "read", Path: c.procPath + "/" + name, Err: rerr}
+	}
+	return data, nil
+}
+
+func (c *Collector) readCPUTimes(dirfd int) (cpuSample, error) {
+	data, err := c.readProcFile(dirfd, procStatPath[:], "stat")
 	if err != nil {
 		return cpuSample{}, err
 	}
 	return parseCPUStat(data)
 }
 
+func isSpaceByte(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r'
+}
+
+func parseUintBytes(b []byte) (uint64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	var v uint64
+	for _, ch := range b {
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		d := uint64(ch - '0')
+		if v > (math.MaxUint64-d)/10 {
+			return 0, false
+		}
+		v = v*10 + d
+	}
+	return v, true
+}
+
+func parseIntBytes(b []byte) (int64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	neg := false
+	switch b[0] {
+	case '-':
+		neg = true
+		b = b[1:]
+	case '+':
+		b = b[1:]
+	}
+	if len(b) == 0 {
+		return 0, false
+	}
+	var v uint64
+	for _, ch := range b {
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		d := uint64(ch - '0')
+		if v > (math.MaxUint64-d)/10 {
+			return 0, false
+		}
+		v = v*10 + d
+	}
+	if neg {
+		if v > 1<<63 {
+			return 0, false
+		}
+		return -int64(v), true
+	}
+	if v > math.MaxInt64 {
+		return 0, false
+	}
+	return int64(v), true
+}
+
 func parseCPUStat(data []byte) (cpuSample, error) {
-	for _, line := range strings.Split(string(data), "\n") {
-		if !strings.HasPrefix(line, "cpu ") {
+	for len(data) > 0 {
+		line := data
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			line = data[:i]
+			data = data[i+1:]
+		} else {
+			data = nil
+		}
+		if len(line) < 4 || line[0] != 'c' || line[1] != 'p' || line[2] != 'u' || line[3] != ' ' {
 			continue
 		}
-		f := strings.Fields(line)
+		rest := line[4:]
 		// cpu user nice system idle iowait irq softirq steal [guest guest_nice]
-		if len(f) < 9 {
-			return cpuSample{}, errors.New("unexpected /proc/stat format")
-		}
 		var vals [8]uint64
-		for i := 0; i < 8; i++ {
-			v, err := strconv.ParseUint(f[i+1], 10, 64)
-			if err != nil {
-				return cpuSample{}, fmt.Errorf("parse /proc/stat: %w", err)
+		for i := range vals {
+			for len(rest) > 0 && isSpaceByte(rest[0]) {
+				rest = rest[1:]
+			}
+			j := 0
+			for j < len(rest) && !isSpaceByte(rest[j]) {
+				j++
+			}
+			if j == 0 {
+				return cpuSample{}, errors.New("unexpected /proc/stat format")
+			}
+			v, ok := parseUintBytes(rest[:j])
+			if !ok {
+				return cpuSample{}, errors.New("parse /proc/stat: invalid syntax")
 			}
 			vals[i] = v
+			rest = rest[j:]
 		}
 		var s cpuSample
 		for _, v := range vals {
@@ -167,8 +408,8 @@ func parseCPUStat(data []byte) (cpuSample, error) {
 	return cpuSample{}, errors.New("no cpu line in /proc/stat")
 }
 
-func readMeminfo() (total, available uint64, err error) {
-	data, err := os.ReadFile("/proc/meminfo")
+func (c *Collector) readMeminfo(dirfd int) (total, available uint64, err error) {
+	data, err := c.readProcFile(dirfd, procMeminfoPath[:], "meminfo")
 	if err != nil {
 		return 0, 0, err
 	}
@@ -176,37 +417,71 @@ func readMeminfo() (total, available uint64, err error) {
 }
 
 func parseMeminfo(data []byte) (total, available uint64, err error) {
-	vals := map[string]uint64{}
-	for _, line := range strings.Split(string(data), "\n") {
-		key, rest, ok := strings.Cut(line, ":")
+	var (
+		memTotal, memAvail                     uint64
+		memFree, buffers, cached, sReclaimable uint64
+		shmem                                  uint64
+		hasTotal, hasAvail                     bool
+	)
+	for len(data) > 0 {
+		line := data
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			line = data[:i]
+			data = data[i+1:]
+		} else {
+			data = nil
+		}
+		colon := bytes.IndexByte(line, ':')
+		if colon <= 0 {
+			continue
+		}
+		rest := line[colon+1:]
+		for len(rest) > 0 && isSpaceByte(rest[0]) {
+			rest = rest[1:]
+		}
+		j := 0
+		for j < len(rest) && !isSpaceByte(rest[j]) {
+			j++
+		}
+		if j == 0 {
+			continue
+		}
+		v, ok := parseUintBytes(rest[:j])
 		if !ok {
 			continue
 		}
-		fields := strings.Fields(rest)
-		if len(fields) == 0 {
-			continue
+		v *= 1024 // values are in kB
+		switch string(line[:colon]) {
+		case "MemTotal":
+			memTotal, hasTotal = v, true
+		case "MemAvailable":
+			memAvail, hasAvail = v, true
+		case "MemFree":
+			memFree = v
+		case "Buffers":
+			buffers = v
+		case "Cached":
+			cached = v
+		case "SReclaimable":
+			sReclaimable = v
+		case "Shmem":
+			shmem = v
 		}
-		v, perr := strconv.ParseUint(fields[0], 10, 64)
-		if perr != nil {
-			continue
-		}
-		vals[key] = v * 1024 // values are in kB
 	}
-	total, ok := vals["MemTotal"]
-	if !ok || total == 0 {
+	if !hasTotal || memTotal == 0 {
 		return 0, 0, errors.New("MemTotal missing from /proc/meminfo")
 	}
-	if avail, ok := vals["MemAvailable"]; ok {
-		return total, min(avail, total), nil
+	if hasAvail {
+		return memTotal, min(memAvail, memTotal), nil
 	}
 	// Older kernels: MemFree + Buffers + Cached + SReclaimable - Shmem.
-	avail := vals["MemFree"] + vals["Buffers"] + vals["Cached"] + vals["SReclaimable"]
-	if shmem := vals["Shmem"]; shmem < avail {
+	avail := memFree + buffers + cached + sReclaimable
+	if shmem < avail {
 		avail -= shmem
 	} else {
 		avail = 0
 	}
-	return total, min(avail, total), nil
+	return memTotal, min(avail, memTotal), nil
 }
 
 func readDisk(path string) (total, used, avail uint64, err error) {
@@ -221,8 +496,8 @@ func readDisk(path string) (total, used, avail uint64, err error) {
 	return total, used, avail, nil
 }
 
-func readLoad1() (float64, error) {
-	data, err := os.ReadFile("/proc/loadavg")
+func (c *Collector) readLoad1(dirfd int) (float64, error) {
+	data, err := c.readProcFile(dirfd, procLoadavgPath[:], "loadavg")
 	if err != nil {
 		return 0, err
 	}
@@ -230,160 +505,335 @@ func readLoad1() (float64, error) {
 }
 
 func parseLoadavg(data []byte) (float64, error) {
-	fields := strings.Fields(string(data))
-	if len(fields) == 0 {
+	i := 0
+	for i < len(data) && isSpaceByte(data[i]) {
+		i++
+	}
+	j := i
+	for j < len(data) && !isSpaceByte(data[j]) {
+		j++
+	}
+	if j == i {
 		return 0, errors.New("empty /proc/loadavg")
 	}
-	v, err := strconv.ParseFloat(fields[0], 64)
+	v, err := strconv.ParseFloat(string(data[i:j]), 64)
 	if err != nil {
 		return 0, fmt.Errorf("parse /proc/loadavg: %w", err)
 	}
 	return v, nil
 }
 
-func readUptime() (int64, error) {
-	data, err := os.ReadFile("/proc/uptime")
+func (c *Collector) readUptime(dirfd int) (int64, error) {
+	data, err := c.readProcFile(dirfd, procUptimePath[:], "uptime")
 	if err != nil {
 		return 0, err
 	}
-	fields := strings.Fields(string(data))
-	if len(fields) == 0 {
+	return parseUptime(data)
+}
+
+func parseUptime(data []byte) (int64, error) {
+	i := 0
+	for i < len(data) && isSpaceByte(data[i]) {
+		i++
+	}
+	j := i
+	for j < len(data) && !isSpaceByte(data[j]) {
+		j++
+	}
+	if j == i {
 		return 0, errors.New("empty /proc/uptime")
 	}
-	v, err := strconv.ParseFloat(fields[0], 64)
+	v, err := strconv.ParseFloat(string(data[i:j]), 64)
 	if err != nil || v < 0 {
 		return 0, errors.New("parse /proc/uptime: invalid value")
 	}
 	return int64(v), nil
 }
 
-// parseProcStatLine extracts comm, utime+stime ticks and RSS pages from
-// /proc/<pid>/stat. The comm field can contain spaces and parentheses, so the
-// line is split at the last ')'.
-func parseProcStatLine(line string) (name string, ticks uint64, rssPages int64, ok bool) {
-	open := strings.IndexByte(line, '(')
-	closeIdx := strings.LastIndexByte(line, ')')
+// parseProcStat extracts the comm bounds, utime+stime ticks and RSS pages from
+// a /proc/<pid>/stat file. The comm field can contain spaces and parentheses,
+// so the line is split at the last ')'. It performs no allocations.
+func parseProcStat(data []byte) (nameStart, nameEnd int, ticks uint64, rssPages int64, ok bool) {
+	open := bytes.IndexByte(data, '(')
+	closeIdx := bytes.LastIndexByte(data, ')')
 	if open < 0 || closeIdx <= open {
-		return "", 0, 0, false
+		return 0, 0, 0, 0, false
 	}
-	name = line[open+1 : closeIdx]
-	rest := strings.Fields(line[closeIdx+1:])
-	// rest[0] is field 3 (state). utime is field 14 (index 11), stime is
+	rest := data[closeIdx+1:]
+	// field 0 is field 3 (state). utime is field 14 (index 11), stime is
 	// field 15 (index 12), rss is field 24 (index 21).
-	if len(rest) < 22 {
-		return "", 0, 0, false
+	for field := 0; field <= 21; field++ {
+		for len(rest) > 0 && isSpaceByte(rest[0]) {
+			rest = rest[1:]
+		}
+		if len(rest) == 0 {
+			return 0, 0, 0, 0, false
+		}
+		j := 0
+		for j < len(rest) && !isSpaceByte(rest[j]) {
+			j++
+		}
+		tok := rest[:j]
+		switch field {
+		case 11:
+			v, okv := parseUintBytes(tok)
+			if !okv {
+				return 0, 0, 0, 0, false
+			}
+			ticks = v
+		case 12:
+			v, okv := parseUintBytes(tok)
+			if !okv {
+				return 0, 0, 0, 0, false
+			}
+			ticks += v
+		case 21:
+			v, okv := parseIntBytes(tok)
+			if !okv {
+				return 0, 0, 0, 0, false
+			}
+			rssPages = v
+		}
+		rest = rest[j:]
 	}
-	utime, err1 := strconv.ParseUint(rest[11], 10, 64)
-	stime, err2 := strconv.ParseUint(rest[12], 10, 64)
-	rss, err3 := strconv.ParseInt(rest[21], 10, 64)
-	if err1 != nil || err2 != nil || err3 != nil {
-		return "", 0, 0, false
-	}
-	return name, utime + stime, rss, true
+	return open + 1, closeIdx, ticks, rssPages, true
 }
 
-func snapshotProcTicks() map[int]uint64 {
-	out := map[int]uint64{}
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return out
+// parseProcStatLine extracts comm, utime+stime ticks and RSS pages from
+// /proc/<pid>/stat.
+func parseProcStatLine(line string) (name string, ticks uint64, rssPages int64, ok bool) {
+	ns, ne, ticks, rss, ok := parseProcStat([]byte(line))
+	if !ok {
+		return "", 0, 0, false
 	}
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
+	return line[ns:ne], ticks, rss, true
+}
+
+func parsePIDBytes(b []byte) (int, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	var v uint64
+	for _, ch := range b {
+		if ch < '0' || ch > '9' {
+			return 0, false
 		}
-		pid, err := strconv.Atoi(e.Name())
-		if err != nil || pid <= 0 {
-			continue
+		d := uint64(ch - '0')
+		if v > (math.MaxUint64-d)/10 {
+			return 0, false
 		}
-		data, err := os.ReadFile("/proc/" + e.Name() + "/stat")
+		v = v*10 + d
+	}
+	if v == 0 || v > uint64(^uint(0)>>1) {
+		return 0, false
+	}
+	return int(v), true
+}
+
+var direntNameOffset = func() int {
+	var d syscall.Dirent
+	return int(unsafe.Offsetof(d.Name))
+}()
+
+// listPIDs enumerates numeric entries in the open proc directory with raw
+// getdents64 so no DirEntry slice or lstat per entry is needed.
+func (c *Collector) listPIDs(dirfd int) []int {
+	pids := c.pids[:0]
+	buf := c.dirBuf
+	for {
+		n, _, errno := syscall.RawSyscall(syscall.SYS_GETDENTS64,
+			uintptr(dirfd), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+		if errno != 0 {
+			if errno == syscall.EINTR {
+				continue
+			}
+			break
+		}
+		total := int(n)
+		if total == 0 {
+			break
+		}
+		for off := 0; off+direntNameOffset < total; {
+			d := (*syscall.Dirent)(unsafe.Pointer(&buf[off]))
+			reclen := int(d.Reclen)
+			if reclen < direntNameOffset+1 || off+reclen > total {
+				break
+			}
+			if d.Type == syscall.DT_DIR || d.Type == syscall.DT_UNKNOWN {
+				name := buf[off+direntNameOffset : off+reclen]
+				if i := bytes.IndexByte(name, 0); i >= 0 {
+					name = name[:i]
+				}
+				if pid, ok := parsePIDBytes(name); ok {
+					pids = append(pids, pid)
+				}
+			}
+			off += reclen
+		}
+	}
+	c.pids = pids
+	return pids
+}
+
+// readPIDStat reads /proc/<pid>/stat via the proc directory fd into the shared
+// scratch buffer. The returned bytes are valid until the next read.
+func (c *Collector) readPIDStat(dirfd, pid int) ([]byte, error) {
+	p := strconv.AppendInt(c.pathBuf[:0], int64(pid), 10)
+	p = append(p, '/', 's', 't', 'a', 't', 0)
+	fd, err := openatPath(dirfd, p)
+	if err != nil {
+		return nil, err
+	}
+	data, rerr := readAllFD(fd, c.buf)
+	closeFD(fd)
+	c.buf = data[:0]
+	return data, rerr
+}
+
+func (c *Collector) snapshotProcTicks(dirfd int, out map[int]uint64) {
+	if dirfd < 0 {
+		return
+	}
+	pids := c.listPIDs(dirfd)
+	for _, pid := range pids {
+		data, err := c.readPIDStat(dirfd, pid)
 		if err != nil {
 			continue
 		}
-		_, ticks, _, ok := parseProcStatLine(string(data))
+		_, _, ticks, _, ok := parseProcStat(data)
 		if ok {
 			out[pid] = ticks
 		}
 	}
-	return out
 }
 
-func collectProcesses(prev map[int]uint64, deltaTotal uint64, cores int, pageSize int64) (topCPU, topMem []Process, current map[int]uint64) {
-	current = map[int]uint64{}
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return []Process{}, []Process{}, current
+func betterCPU(a, b procCandidate) bool {
+	if a.cpu != b.cpu {
+		return a.cpu > b.cpu
 	}
-	all := make([]Process, 0, 128)
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
+	if a.mem != b.mem {
+		return a.mem > b.mem
+	}
+	return a.pid < b.pid
+}
+
+func betterMem(a, b procCandidate) bool {
+	if a.mem != b.mem {
+		return a.mem > b.mem
+	}
+	if a.cpu != b.cpu {
+		return a.cpu > b.cpu
+	}
+	return a.pid < b.pid
+}
+
+func topInsert(top *[5]procCandidate, n *int, cand procCandidate, better func(a, b procCandidate) bool) {
+	k := *n
+	if k == 5 {
+		if !better(cand, top[4]) {
+			return
 		}
-		pid, err := strconv.Atoi(e.Name())
-		if err != nil || pid <= 0 {
-			continue
+		i := 4
+		for i > 0 && better(cand, top[i-1]) {
+			top[i] = top[i-1]
+			i--
 		}
-		data, err := os.ReadFile("/proc/" + e.Name() + "/stat")
+		top[i] = cand
+		return
+	}
+	i := k
+	for i > 0 && better(cand, top[i-1]) {
+		top[i] = top[i-1]
+		i--
+	}
+	top[i] = cand
+	*n = k + 1
+}
+
+func (c *Collector) collectProcesses(dirfd int, deltaTotal uint64) (topCPU, topMem []Process) {
+	clear(c.curProc)
+	if dirfd < 0 {
+		c.prevProc, c.curProc = c.curProc, c.prevProc
+		return []Process{}, []Process{}
+	}
+	pids := c.listPIDs(dirfd)
+	names := c.names[:0]
+	cands := c.candidates[:0]
+	coresF := float64(c.cores)
+	maxCPU := coresF * 100
+	deltaTotalF := float64(deltaTotal)
+
+	for _, pid := range pids {
+		data, err := c.readPIDStat(dirfd, pid)
 		if err != nil {
 			continue
 		}
-		name, ticks, rssPages, ok := parseProcStatLine(string(data))
+		nameStart, nameEnd, ticks, rssPages, ok := parseProcStat(data)
 		if !ok {
 			continue
 		}
-		current[pid] = ticks
+		c.curProc[pid] = ticks
 		delta := ticks
-		if before, seen := prev[pid]; seen && ticks >= before {
+		if before, seen := c.prevProc[pid]; seen && ticks >= before {
 			delta = ticks - before
 		}
 		var cpu float64
 		if deltaTotal > 0 && delta > 0 {
-			cpu = float64(delta) / float64(deltaTotal) * 100 * float64(cores)
-			if maxCPU := float64(cores) * 100; cpu > maxCPU {
+			cpu = float64(delta) / deltaTotalF * 100 * coresF
+			if cpu > maxCPU {
 				cpu = maxCPU
 			}
 		}
 		var mem int64
 		if rssPages > 0 {
-			mem = rssPages * pageSize
+			mem = rssPages * c.pageSize
 		}
-		all = append(all, Process{Name: name, PID: pid, CPU: math.Round(cpu*100) / 100, Mem: mem})
+		off := uint32(len(names))
+		names = append(names, data[nameStart:nameEnd]...)
+		cands = append(cands, procCandidate{
+			pid:     pid,
+			nameOff: off,
+			nameLen: uint32(nameEnd - nameStart),
+			cpu:     math.Round(cpu*100) / 100,
+			mem:     mem,
+		})
 	}
+	c.names = names
+	c.candidates = cands
+	c.prevProc, c.curProc = c.curProc, c.prevProc
+	return topProcesses(cands, names)
+}
 
-	byCPU := append([]Process(nil), all...)
-	sort.Slice(byCPU, func(i, j int) bool {
-		if byCPU[i].CPU != byCPU[j].CPU {
-			return byCPU[i].CPU > byCPU[j].CPU
-		}
-		if byCPU[i].Mem != byCPU[j].Mem {
-			return byCPU[i].Mem > byCPU[j].Mem
-		}
-		return byCPU[i].PID < byCPU[j].PID
-	})
-	if len(byCPU) > 5 {
-		byCPU = byCPU[:5]
+// topProcesses selects the top 5 processes by CPU and by memory with the same
+// tie-breaking as a full sort, in O(n) time and without sorting two copies.
+func topProcesses(cands []procCandidate, names []byte) (topCPU, topMem []Process) {
+	var topC, topM [5]procCandidate
+	nC, nM := 0, 0
+	for _, cand := range cands {
+		topInsert(&topC, &nC, cand, betterCPU)
+		topInsert(&topM, &nM, cand, betterMem)
 	}
-
-	byMem := append([]Process(nil), all...)
-	sort.Slice(byMem, func(i, j int) bool {
-		if byMem[i].Mem != byMem[j].Mem {
-			return byMem[i].Mem > byMem[j].Mem
+	materialize := func(top *[5]procCandidate, n int, reuse []Process) []Process {
+		out := make([]Process, n)
+		for i := 0; i < n; i++ {
+			cand := top[i]
+			name := ""
+			for j := range reuse {
+				if reuse[j].PID == cand.pid {
+					name = reuse[j].Name
+					break
+				}
+			}
+			if name == "" {
+				name = string(names[cand.nameOff : cand.nameOff+cand.nameLen])
+			}
+			out[i] = Process{Name: name, PID: cand.pid, CPU: cand.cpu, Mem: cand.mem}
 		}
-		if byMem[i].CPU != byMem[j].CPU {
-			return byMem[i].CPU > byMem[j].CPU
-		}
-		return byMem[i].PID < byMem[j].PID
-	})
-	if len(byMem) > 5 {
-		byMem = byMem[:5]
+		return out
 	}
-	if byCPU == nil {
-		byCPU = []Process{}
-	}
-	if byMem == nil {
-		byMem = []Process{}
-	}
-	return byCPU, byMem, current
+	topCPU = materialize(&topC, nC, nil)
+	topMem = materialize(&topM, nM, topCPU)
+	return topCPU, topMem
 }
 
 func round2(v float64) float64 { return math.Round(v*100) / 100 }
