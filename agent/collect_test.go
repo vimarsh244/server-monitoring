@@ -211,6 +211,11 @@ func TestParseLoadAndUptimeEdgeCases(t *testing.T) {
 	if _, err := parseLoadavg([]byte("x y\n")); err == nil {
 		t.Fatal("invalid loadavg should fail")
 	}
+	for _, bad := range []string{"NaN 0 0\n", "Inf 0 0\n", "-Inf 0 0\n"} {
+		if _, err := parseLoadavg([]byte(bad)); err == nil {
+			t.Fatalf("non-finite loadavg %q should fail", bad)
+		}
+	}
 	if v, err := parseUptime([]byte("12345.99 100.00\n")); err != nil || v != 12345 {
 		t.Fatalf("uptime got %v, %v", v, err)
 	}
@@ -219,6 +224,56 @@ func TestParseLoadAndUptimeEdgeCases(t *testing.T) {
 	}
 	if _, err := parseUptime([]byte("abc 2\n")); err == nil {
 		t.Fatal("invalid uptime should fail")
+	}
+	for _, bad := range []string{"NaN 1\n", "Inf 1\n", "-Inf 1\n", "1e30 1\n"} {
+		if _, err := parseUptime([]byte(bad)); err == nil {
+			t.Fatalf("out-of-range uptime %q should fail", bad)
+		}
+	}
+}
+
+func TestParseMeminfoRejectsOverflow(t *testing.T) {
+	// Values that would overflow when converted from kB to bytes are ignored,
+	// so MemTotal is treated as missing instead of becoming a wrapped number.
+	for _, bad := range []string{
+		"MemTotal: 18014398509481984 kB\nMemAvailable: 0 kB\n",
+		"MemTotal: 18446744073709551615 kB\nMemAvailable: 0 kB\n",
+	} {
+		if _, _, err := parseMeminfo([]byte(bad)); err == nil {
+			t.Fatalf("parseMeminfo(%q) should fail", bad)
+		}
+	}
+	total, avail, err := parseMeminfo([]byte("MemTotal: 1000 kB\nMemAvailable: 18446744073709551615 kB\nMemFree: 100 kB\n"))
+	if err != nil || total != 1000*1024 || avail != 100*1024 {
+		t.Fatalf("absurd MemAvailable should be ignored: total=%d avail=%d err=%v", total, avail, err)
+	}
+}
+
+func TestReadAllFDCap(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "proc-big-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := f.Truncate(maxProcFileBytes + 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readAllFD(int(f.Fd()), make([]byte, 0, 4096)); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("oversized proc file should error, got %v", err)
+	}
+
+	small := filepath.Join(t.TempDir(), "proc-small")
+	if err := os.WriteFile(small, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sf, err := os.Open(small)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sf.Close()
+	data, err := readAllFD(int(sf.Fd()), make([]byte, 0, 4096))
+	if err != nil || string(data) != "ok" {
+		t.Fatalf("small read: data=%q err=%v", data, err)
 	}
 }
 

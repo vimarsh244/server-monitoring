@@ -1,9 +1,17 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestParseCPUStat(t *testing.T) {
@@ -113,6 +121,12 @@ func TestReadConfigFileAndPrecedence(t *testing.T) {
 }
 
 func TestConfigValidation(t *testing.T) {
+	// Keep auto-discovery away from a real ~/.config/vitals/agent.conf.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("VITALS_KEY", "")
+	t.Setenv("VITALS_URL", "")
+	t.Setenv("VITALS_NAME", "")
+	t.Setenv("VITALS_STATE", "")
 	if _, err := loadConfig([]string{"--url", "ftp://example.com", "--key", "x"}); err == nil {
 		t.Fatal("expected invalid scheme error")
 	}
@@ -187,6 +201,207 @@ func TestStateRoundTrip(t *testing.T) {
 	}
 	if _, err := loadState(path); err == nil {
 		t.Fatal("corrupt state should error")
+	}
+}
+
+func TestLoadStateRejectsSymlinkAndOversize(t *testing.T) {
+	dir := t.TempDir()
+	realPath := filepath.Join(dir, "agent.json")
+	st := State{HubURL: "https://mon.example.com", DeviceID: "abc", Token: "secret", Name: "vm"}
+	if err := saveState(realPath, st); err != nil {
+		t.Fatal(err)
+	}
+
+	linkPath := filepath.Join(dir, "link.json")
+	if err := os.Symlink(realPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadState(linkPath); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("symlink state should be rejected, got %v", err)
+	}
+
+	// Missing state is not an error: the agent should enroll.
+	if _, err := loadState(filepath.Join(dir, "missing.json")); err != nil {
+		t.Fatalf("missing state should be nil,nil, got %v", err)
+	}
+	// A dangling symlink must not be treated as "no state yet".
+	dangling := filepath.Join(dir, "dangling.json")
+	if err := os.Symlink(filepath.Join(dir, "missing-target.json"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadState(dangling); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("dangling symlink state should be rejected, got %v", err)
+	}
+
+	// Directories and oversized files are rejected before decoding.
+	subdir := filepath.Join(dir, "state-dir")
+	if err := os.Mkdir(subdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadState(subdir); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("directory state should be rejected, got %v", err)
+	}
+	bigPath := filepath.Join(dir, "big.json")
+	big := append(bytes.Repeat([]byte(" "), maxStateBytes), []byte("{}\n")...)
+	if err := os.WriteFile(bigPath, big, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadState(bigPath); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("oversized state should be rejected, got %v", err)
+	}
+}
+
+func TestConfigFileBoundsAndNonRegular(t *testing.T) {
+	dir := t.TempDir()
+
+	bigPath := filepath.Join(dir, "big.conf")
+	line := []byte("# comment padding padding padding\n")
+	big := bytes.Repeat(line, maxConfigBytes/len(line)+2)
+	if err := os.WriteFile(bigPath, big, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readConfigFile(bigPath); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("oversized config should be rejected, got %v", err)
+	}
+
+	if _, err := readConfigFile(dir); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("directory config should be rejected, got %v", err)
+	}
+
+	goodPath := filepath.Join(dir, "agent.conf")
+	if err := os.WriteFile(goodPath, []byte("VITALS_URL=https://x.example.com\nVITALS_KEY=k\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "link.conf")
+	if err := os.Symlink(goodPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	vals, err := readConfigFile(linkPath)
+	if err != nil || vals["VITALS_KEY"] != "k" {
+		t.Fatalf("symlink to safe config: vals=%v err=%v", vals, err)
+	}
+	if err := os.Chmod(goodPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readConfigFile(linkPath); err == nil || !strings.Contains(err.Error(), "permissions") {
+		t.Fatalf("symlink to open config should be rejected, got %v", err)
+	}
+
+	// Oversized enrollment keys are rejected before they can produce an
+	// oversized Authorization header.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("VITALS_URL", "")
+	t.Setenv("VITALS_KEY", "")
+	t.Setenv("VITALS_STATE", "")
+	t.Setenv("VITALS_NAME", "")
+	key := strings.Repeat("k", maxKeyBytes+1)
+	if _, err := loadConfig([]string{"--url", "https://x.example.com", "--key", key}); err == nil || !strings.Contains(err.Error(), "too long") {
+		t.Fatalf("oversized key should be rejected, got %v", err)
+	}
+}
+
+func TestRunStateErrorsAreOperatorErrors(t *testing.T) {
+	dir := t.TempDir()
+
+	// Loose permissions on the state file need a human (chmod), not a restart.
+	loose := filepath.Join(dir, "loose.json")
+	if err := os.WriteFile(loose, []byte(`{"hub_url":"http://127.0.0.1:1","device_id":"d","device_token":"t","name":"n"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(loose, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt state also needs a human to remove it.
+	corrupt := filepath.Join(dir, "corrupt.json")
+	if err := os.WriteFile(corrupt, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{loose, corrupt} {
+		cfg := Config{HubURL: "http://127.0.0.1:1", Key: "key", Name: "vm", StatePath: path}
+		err := run(context.Background(), cfg, newAgentLogger(io.Discard))
+		var oe *operatorError
+		if !errors.As(err, &oe) {
+			t.Fatalf("run with bad state %s: expected operatorError, got %v", path, err)
+		}
+	}
+}
+
+func TestTruncateRunesAndEnrollMeta(t *testing.T) {
+	cases := []struct {
+		in   string
+		max  int
+		want string
+	}{
+		{"hello", 10, "hello"},
+		{"hello", 3, "hel"},
+		{"héllo", 3, "hél"},
+		{"héllo", 2, "hé"},
+		{"a\xffb", 2, "a\xff"},
+		{"abc", 0, ""},
+		{"abc", -1, ""},
+		{"", 5, ""},
+	}
+	for _, tc := range cases {
+		if got := truncateRunes(tc.in, tc.max); got != tc.want {
+			t.Errorf("truncateRunes(%q, %d) = %q, want %q", tc.in, tc.max, got, tc.want)
+		}
+	}
+	if got := truncateRunes(strings.Repeat("é", 200), 128); utf8.RuneCountInString(got) != 128 || !utf8.ValidString(got) {
+		t.Errorf("multibyte truncation invalid: runes=%d valid=%v", utf8.RuneCountInString(got), utf8.ValidString(got))
+	}
+
+	meta := enrollMeta(Config{Name: "vm"})
+	if meta.Name != "vm" || meta.Arch != runtime.GOARCH || meta.AgentVersion != version {
+		t.Fatalf("unexpected enroll meta: %+v", meta)
+	}
+	if utf8.RuneCountInString(meta.Hostname) > 128 || utf8.RuneCountInString(meta.OS) > 128 || utf8.RuneCountInString(meta.Kernel) > 128 {
+		t.Fatalf("enroll metadata exceeds hub limits: %+v", meta)
+	}
+	if meta.OS == "" || meta.Kernel == "" {
+		t.Fatalf("enroll metadata should include OS and kernel: %+v", meta)
+	}
+}
+
+func TestPayloadFromMetricsSanitizes(t *testing.T) {
+	orig := []Process{{Name: "a", PID: 1, CPU: math.NaN()}, {Name: "b", PID: 2, CPU: math.Inf(1)}, {Name: "c", PID: 3, CPU: 2.5}}
+	m := Metrics{
+		CPU:       math.NaN(),
+		Mem:       math.Inf(1),
+		Disk:      -5,
+		MemUsed:   -1,
+		MemTotal:  1 << 62,
+		DiskUsed:  1 << 62,
+		DiskTotal: -9,
+		Load1:     math.Inf(-1),
+		Uptime:    -7,
+		Cores:     99999,
+		TopCPU:    orig,
+	}
+	p := payloadFromMetrics(m, 30)
+	if p.CPU != 0 || p.Mem != 0 || p.Disk != 0 || p.MemUsed != 0 || p.MemTotal != maxReportBytes ||
+		p.DiskUsed != maxReportBytes || p.DiskTotal != 0 || p.Load1 != 0 || p.Uptime != 0 || p.Cores != maxReportCores {
+		t.Fatalf("payload not clamped: %+v", p)
+	}
+	if p.TopMem == nil || len(p.TopMem) != 0 || len(p.TopCPU) != 3 || p.TopCPU[0].CPU != 0 || p.TopCPU[1].CPU != 0 || p.TopCPU[2].CPU != 2.5 {
+		t.Fatalf("process CPU not sanitized: %+v", p.TopCPU)
+	}
+	if !math.IsNaN(orig[0].CPU) {
+		t.Fatal("payloadFromMetrics must not mutate the caller's process slice")
+	}
+	data, err := encodeReport(p)
+	if err != nil {
+		t.Fatalf("sanitized payload should encode: %v", err)
+	}
+	if !utf8.Valid(data) {
+		t.Fatal("encoded report is not valid UTF-8")
+	}
+
+	// Normal readings pass through unchanged.
+	normal := payloadFromMetrics(Metrics{CPU: 12.5, Mem: 47.25, Disk: 63.1, MemUsed: 100, MemTotal: 1000, DiskUsed: 50, DiskTotal: 100, Load1: 0.5, Uptime: 1234, Cores: 4}, 30)
+	if normal.CPU != 12.5 || normal.Mem != 47.25 || normal.Disk != 63.1 || normal.MemUsed != 100 || normal.MemTotal != 1000 ||
+		normal.DiskUsed != 50 || normal.DiskTotal != 100 || normal.Load1 != 0.5 || normal.Uptime != 1234 || normal.Cores != 4 {
+		t.Fatalf("normal metrics changed: %+v", normal)
 	}
 }
 

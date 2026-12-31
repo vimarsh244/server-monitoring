@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -63,26 +64,104 @@ type reportPayload struct {
 	AgentVersion     string    `json:"agent_version"`
 }
 
-func payloadFromMetrics(m Metrics, currentInterval int) reportPayload {
-	topCPU := m.TopCPU
-	if topCPU == nil {
-		topCPU = []Process{}
+// Report values are bounded to the same ranges the hub accepts, so a single
+// bad reading (for example a non-finite float from a broken /proc source) can
+// never make encodeReport fail or the hub reject every report.
+const (
+	maxReportBytes = int64(1) << 60
+	maxReportCores = 4096
+	maxReportLoad  = 1e9
+)
+
+func finiteOrZero(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
 	}
-	topMem := m.TopMem
-	if topMem == nil {
-		topMem = []Process{}
+	return v
+}
+
+func clampPercent(v float64) float64 {
+	v = finiteOrZero(v)
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
+}
+
+func clampBytes(v int64) int64 {
+	if v < 0 {
+		return 0
+	}
+	if v > maxReportBytes {
+		return maxReportBytes
+	}
+	return v
+}
+
+// finiteProcesses returns list with non-finite or negative CPU values zeroed.
+// It returns list unchanged (no allocation) in the normal case.
+func finiteProcesses(list []Process) []Process {
+	if list == nil {
+		return []Process{}
+	}
+	dirty := false
+	for _, p := range list {
+		if math.IsNaN(p.CPU) || math.IsInf(p.CPU, 0) || p.CPU < 0 {
+			dirty = true
+			break
+		}
+	}
+	if !dirty {
+		return list
+	}
+	out := make([]Process, len(list))
+	for i, p := range list {
+		if p.CPU < 0 || math.IsNaN(p.CPU) || math.IsInf(p.CPU, 0) {
+			p.CPU = 0
+		}
+		out[i] = p
+	}
+	return out
+}
+
+func payloadFromMetrics(m Metrics, currentInterval int) reportPayload {
+	topCPU := finiteProcesses(m.TopCPU)
+	topMem := finiteProcesses(m.TopMem)
+	load1 := finiteOrZero(m.Load1)
+	if load1 < 0 {
+		load1 = 0
+	}
+	if load1 > maxReportLoad {
+		load1 = maxReportLoad
+	}
+	uptime := m.Uptime
+	if uptime < 0 {
+		uptime = 0
+	}
+	if uptime > maxReportBytes {
+		uptime = maxReportBytes
+	}
+	cores := m.Cores
+	if cores < 0 {
+		cores = 0
+	}
+	if cores > maxReportCores {
+		cores = maxReportCores
 	}
 	return reportPayload{
-		CPU:              m.CPU,
-		Mem:              m.Mem,
-		Disk:             m.Disk,
-		MemUsed:          m.MemUsed,
-		MemTotal:         m.MemTotal,
-		DiskUsed:         m.DiskUsed,
-		DiskTotal:        m.DiskTotal,
-		Load1:            m.Load1,
-		Uptime:           m.Uptime,
-		Cores:            m.Cores,
+		CPU:              clampPercent(m.CPU),
+		Mem:              clampPercent(m.Mem),
+		Disk:             clampPercent(m.Disk),
+		MemUsed:          clampBytes(m.MemUsed),
+		MemTotal:         clampBytes(m.MemTotal),
+		DiskUsed:         clampBytes(m.DiskUsed),
+		DiskTotal:        clampBytes(m.DiskTotal),
+		Load1:            load1,
+		Uptime:           uptime,
+		Cores:            cores,
 		TopCPU:           topCPU,
 		TopMem:           topMem,
 		ReportedInterval: currentInterval,

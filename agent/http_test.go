@@ -804,6 +804,79 @@ func TestClientProxyRefusal(t *testing.T) {
 	}
 }
 
+func TestClientRejectsOversizedChunkedTrailers(t *testing.T) {
+	// A zero chunk followed by an endless stream of trailers must be rejected
+	// by the trailer cap instead of reading until the request deadline.
+	resp := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" +
+		strings.Repeat("X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n", 300)
+	if _, _, err := rawExchange(t, resp); err == nil || !strings.Contains(err.Error(), "trailers too large") {
+		t.Fatalf("oversized trailers should error, got %v", err)
+	}
+}
+
+func TestClientCancelDuringProxyConnect(t *testing.T) {
+	// A proxy that accepts the CONNECT but never answers must not delay
+	// context cancellation until the 15s request deadline.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	connCh := make(chan net.Conn, 1)
+	go func() {
+		defer close(done)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		connCh <- conn
+		br := bufio.NewReader(conn)
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil || line == "\r\n" {
+				break
+			}
+		}
+		// Stall until the client closes the connection.
+		_, _ = io.Copy(io.Discard, br)
+		conn.Close()
+	}()
+	t.Cleanup(func() {
+		ln.Close()
+		select {
+		case conn := <-connCh:
+			conn.Close()
+		default:
+		}
+		<-done
+	})
+
+	t.Setenv("HTTPS_PROXY", "http://"+ln.Addr().String())
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	t.Setenv("https_proxy", "")
+	t.Setenv("http_proxy", "")
+	t.Setenv("REQUEST_METHOD", "")
+
+	client, err := newAPIClient("https://hub.test", "key", "0.1.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	if _, err := client.enroll(ctx, enrollRequest{Name: "vm"}); err == nil {
+		t.Fatal("expected error from stalled proxy CONNECT")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("cancellation during CONNECT took too long: %v", elapsed)
+	}
+}
+
 func BenchmarkParseEndpoint(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		if _, _, err := parseEndpoint("https://monitor.example.com:8443/vitals/", false); err != nil {
