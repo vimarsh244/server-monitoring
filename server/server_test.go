@@ -333,7 +333,7 @@ func TestEnrollReportSettingsAndStatus(t *testing.T) {
 
 	// Validation errors.
 	for _, payload := range []map[string]any{
-		{"interval_seconds": 2}, {"interval_seconds": 3601}, {"offline_after_misses": 1}, {"offline_after_misses": 21}, {"retention_days": 0}, {"retention_days": 366}, {},
+		{"interval_seconds": 2}, {"interval_seconds": 3601}, {"offline_after_misses": 1}, {"offline_after_misses": 21}, {"retention_days": -1}, {"retention_days": 366}, {},
 	} {
 		status, body, _ = doReq(t, client, http.MethodPatch, base+"/api/settings", payload, "")
 		mustStatus(t, status, http.StatusBadRequest, body)
@@ -924,10 +924,17 @@ func TestMigrateV1ToV2(t *testing.T) {
 	if err != nil || dev.Name != "old-vm" {
 		t.Fatalf("existing device lost during migration: %+v %v", dev, err)
 	}
-	// Enroll key column + sessions table exist and new machines can be created.
+	// Enroll key column + sessions table + retention override exist and new
+	// machines can be created. Existing devices inherit the global retention.
 	var count int
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('devices') WHERE name = 'enroll_key_hash'`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("enroll_key_hash column missing after migration: %d %v", count, err)
+	}
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('devices') WHERE name = 'retention_override'`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("retention_override column missing after migration: %d %v", count, err)
+	}
+	if dev.RetentionOverride != nil {
+		t.Fatalf("migrated device should inherit global retention, got %v", *dev.RetentionOverride)
 	}
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&count); err != nil {
 		t.Fatalf("sessions table missing after migration: %v", err)

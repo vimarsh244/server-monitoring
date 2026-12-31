@@ -24,7 +24,15 @@ var (
 	ErrNameTaken = errors.New("a machine with that name already exists")
 )
 
-const schemaVersion = 3
+const schemaVersion = 4
+
+// Retention is stored as a number of days. Zero means forever (never prune);
+// finite values range from 1 to maxRetentionDays. A NULL device override
+// inherits the global setting.
+const (
+	retentionForever = 0
+	maxRetentionDays = 365
+)
 
 const schemaSQL = `
 CREATE TABLE IF NOT EXISTS settings (
@@ -50,7 +58,8 @@ CREATE TABLE IF NOT EXISTS devices (
 	kernel            TEXT NOT NULL DEFAULT '',
 	arch              TEXT NOT NULL DEFAULT '',
 	agent_version     TEXT NOT NULL DEFAULT '',
-	interval_override INTEGER
+	interval_override INTEGER,
+	retention_override INTEGER
 );
 -- Each machine gets its own random enrollment key. Only its SHA-256 hash is
 -- stored, and it can enroll only the device row it belongs to.
@@ -95,6 +104,21 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
 `
 
+// ensureRetentionColumn adds devices.retention_override for databases created
+// before schema v4. Existing machines keep NULL and inherit the global default.
+func ensureRetentionColumn(ctx context.Context, tx *sql.Tx) error {
+	var hasColumn int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('devices') WHERE name = 'retention_override'`).Scan(&hasColumn); err != nil {
+		return fmt.Errorf("inspect retention schema: %w", err)
+	}
+	if hasColumn == 0 {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE devices ADD COLUMN retention_override INTEGER`); err != nil {
+			return fmt.Errorf("migrate retention override column: %w", err)
+		}
+	}
+	return nil
+}
+
 // migrateCoveringIndexSQL swaps the old (device_id, ts) index for a covering
 // index that also holds the columns read by series queries.
 const migrateCoveringIndexSQL = `
@@ -130,18 +154,19 @@ type Settings struct {
 }
 
 type Device struct {
-	ID               string
-	Name             string
-	TokenHash        string
-	CreatedAt        int64
-	LastSeen         *int64
-	LastIP           string
-	Hostname         string
-	OS               string
-	Kernel           string
-	Arch             string
-	AgentVersion     string
-	IntervalOverride *int
+	ID                string
+	Name              string
+	TokenHash         string
+	CreatedAt         int64
+	LastSeen          *int64
+	LastIP            string
+	Hostname          string
+	OS                string
+	Kernel            string
+	Arch              string
+	AgentVersion      string
+	IntervalOverride  *int
+	RetentionOverride *int
 }
 
 type Process struct {
@@ -256,13 +281,17 @@ func migrate(ctx context.Context, db *sql.DB) error {
 			return fmt.Errorf("apply schema: %w", err)
 		}
 	case 1:
-		// v1 -> v3: add per-machine enrollment keys + server-side sessions,
-		// and replace the old (device_id, ts) index with the covering index.
+		// v1 -> v4: add per-machine enrollment keys + server-side sessions,
+		// replace the old (device_id, ts) index with the covering index, and
+		// add the per-machine retention override.
 		if _, err := tx.ExecContext(ctx, migratePrivacySQL); err != nil {
 			return fmt.Errorf("migrate v1 privacy schema: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, migrateCoveringIndexSQL); err != nil {
 			return fmt.Errorf("migrate v1 covering index: %w", err)
+		}
+		if err := ensureRetentionColumn(ctx, tx); err != nil {
+			return err
 		}
 	case 2:
 		// A v2 database may come from either the privacy-only migration
@@ -290,6 +319,14 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		}
 		if _, err := tx.ExecContext(ctx, migrateCoveringIndexSQL); err != nil {
 			return fmt.Errorf("migrate v2 covering index: %w", err)
+		}
+		if err := ensureRetentionColumn(ctx, tx); err != nil {
+			return err
+		}
+	case 3:
+		// v3 -> v4: add the per-machine retention override column.
+		if err := ensureRetentionColumn(ctx, tx); err != nil {
+			return err
 		}
 	default:
 		return fmt.Errorf("no migration path from database schema version %d", version)
@@ -408,6 +445,21 @@ func effectiveInterval(dev Device, settings Settings) int {
 		return *dev.IntervalOverride
 	}
 	return settings.IntervalSeconds
+}
+
+// validRetentionDays accepts Forever (0) and finite windows from 1 to
+// maxRetentionDays days.
+func validRetentionDays(days int) bool {
+	return days == retentionForever || (days >= 1 && days <= maxRetentionDays)
+}
+
+// effectiveRetentionDays returns the retention that applies to one device:
+// its own override when set, otherwise the global default. Zero means Forever.
+func effectiveRetentionDays(dev Device, settings Settings) int {
+	if dev.RetentionOverride != nil {
+		return *dev.RetentionOverride
+	}
+	return settings.RetentionDays
 }
 
 func deviceStatus(dev Device, settings Settings, now int64) string {
@@ -535,12 +587,12 @@ type scanner interface {
 	Scan(dest ...any) error
 }
 
-const deviceColumns = `id, name, token_hash, created_at, last_seen, last_ip, hostname, os, kernel, arch, agent_version, interval_override`
+const deviceColumns = `id, name, token_hash, created_at, last_seen, last_ip, hostname, os, kernel, arch, agent_version, interval_override, retention_override`
 
 func scanDevice(sc scanner) (Device, error) {
 	var d Device
-	var lastSeen, override sql.NullInt64
-	err := sc.Scan(&d.ID, &d.Name, &d.TokenHash, &d.CreatedAt, &lastSeen, &d.LastIP, &d.Hostname, &d.OS, &d.Kernel, &d.Arch, &d.AgentVersion, &override)
+	var lastSeen, intervalOverride, retentionOverride sql.NullInt64
+	err := sc.Scan(&d.ID, &d.Name, &d.TokenHash, &d.CreatedAt, &lastSeen, &d.LastIP, &d.Hostname, &d.OS, &d.Kernel, &d.Arch, &d.AgentVersion, &intervalOverride, &retentionOverride)
 	if err != nil {
 		return d, err
 	}
@@ -548,9 +600,13 @@ func scanDevice(sc scanner) (Device, error) {
 		v := lastSeen.Int64
 		d.LastSeen = &v
 	}
-	if override.Valid {
-		v := int(override.Int64)
+	if intervalOverride.Valid {
+		v := int(intervalOverride.Int64)
 		d.IntervalOverride = &v
+	}
+	if retentionOverride.Valid {
+		v := int(retentionOverride.Int64)
+		d.RetentionOverride = &v
 	}
 	return d, nil
 }
@@ -631,7 +687,7 @@ func (s *Store) ListDevices(ctx context.Context) ([]Device, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) UpdateDevice(ctx context.Context, id string, name *string, intervalSet bool, intervalOverride *int) (*Device, error) {
+func (s *Store) UpdateDevice(ctx context.Context, id string, name *string, intervalSet bool, intervalOverride *int, retentionSet bool, retentionOverride *int) (*Device, error) {
 	dev, err := s.GetDevice(ctx, id)
 	if err != nil {
 		return nil, err
@@ -650,7 +706,11 @@ func (s *Store) UpdateDevice(ctx context.Context, id string, name *string, inter
 	if intervalSet {
 		dev.IntervalOverride = intervalOverride
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE devices SET name = ?, interval_override = ? WHERE id = ?`, dev.Name, nullableInt(dev.IntervalOverride), id); err != nil {
+	if retentionSet {
+		dev.RetentionOverride = retentionOverride
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE devices SET name = ?, interval_override = ?, retention_override = ? WHERE id = ?`,
+		dev.Name, nullableInt(dev.IntervalOverride), nullableInt(dev.RetentionOverride), id); err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return nil, ErrNameTaken
 		}
@@ -785,38 +845,65 @@ func (s *Store) DeleteExpiredSessions(ctx context.Context, now int64) error {
 	return err
 }
 
-func (s *Store) PruneReports(ctx context.Context, olderThan int64) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM reports WHERE ts < ?`, olderThan)
+// PruneExpiredReports removes reports older than each machine's effective
+// retention window as of now (Unix seconds). Machines with an override use it;
+// the rest follow the global retention_days setting. Devices with Forever
+// retention (0) are skipped and never pruned.
+func (s *Store) PruneExpiredReports(ctx context.Context, now int64) (int64, error) {
+	settings, err := s.GetSettings(ctx)
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	devices, err := s.ListDevices(ctx)
+	if err != nil {
+		return 0, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var total int64
+	for _, dev := range devices {
+		days := effectiveRetentionDays(dev, settings)
+		if days == retentionForever {
+			continue
+		}
+		if days < 1 {
+			days = 1
+		}
+		cutoff := now - int64(days)*daySeconds
+		res, err := tx.ExecContext(ctx, `DELETE FROM reports WHERE device_id = ? AND ts < ?`, dev.ID, cutoff)
+		if err != nil {
+			return 0, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return total, nil
 }
 
 func (s *Store) cleanupLoop(ctx context.Context, logger *slog.Logger) {
 	run := func() {
-		settings, err := s.GetSettings(ctx)
-		if err != nil {
-			if ctx.Err() == nil {
-				logger.Error("retention: read settings", "err", err)
-			}
-			return
-		}
-		cutoff := time.Now().Unix() - int64(settings.RetentionDays)*86400
-		n, err := s.PruneReports(ctx, cutoff)
+		now := time.Now().Unix()
+		n, err := s.PruneExpiredReports(ctx, now)
 		if err != nil {
 			if ctx.Err() == nil {
 				logger.Error("retention: prune reports", "err", err)
 			}
-			return
-		}
-		if n > 0 {
-			logger.Info("retention: pruned old reports", "rows", n, "older_than_days", settings.RetentionDays)
+		} else if n > 0 {
+			logger.Info("retention: pruned old reports", "rows", n)
 			if _, err := s.db.ExecContext(ctx, `PRAGMA incremental_vacuum`); err != nil && ctx.Err() == nil {
 				logger.Warn("retention: incremental vacuum", "err", err)
 			}
 		}
-		if err := s.DeleteExpiredSessions(ctx, time.Now().Unix()); err != nil && ctx.Err() == nil {
+		if err := s.DeleteExpiredSessions(ctx, now); err != nil && ctx.Err() == nil {
 			logger.Warn("sessions: cleanup", "err", err)
 		}
 	}

@@ -50,7 +50,8 @@ CREATE TABLE IF NOT EXISTS devices (
     kernel            TEXT NOT NULL DEFAULT '',
     arch              TEXT NOT NULL DEFAULT '',
     agent_version     TEXT NOT NULL DEFAULT '',
-    interval_override INTEGER
+    interval_override INTEGER,
+    retention_override INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_enroll_key_hash ON devices(enroll_key_hash) WHERE enroll_key_hash IS NOT NULL;
 
@@ -83,7 +84,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at  INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
-PRAGMA user_version = 3;
+PRAGMA user_version = 4;
 """
 
 GIB = 1024 ** 3

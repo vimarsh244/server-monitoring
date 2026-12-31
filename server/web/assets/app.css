@@ -2252,7 +2252,8 @@ svg {
   opacity: 0.5;
   pointer-events: none;
 }
-.custom-interval .input-wrap {
+.custom-interval .input-wrap,
+.custom-interval .select-wrap {
   min-width: 132px;
   height: 34px;
 }

@@ -56,22 +56,24 @@ var dayPresets = []int{7, 30, 90, 180, 365}
 // availableRanges builds the chart range buttons for a retention setting.
 // It always includes 15m, 1h, 6h and 24h, adds standard day presets up to the
 // retention window, and includes the full retention window itself when it is
-// longer than 30 days and not already a preset (for example "45d").
+// longer than 30 days and not already a preset (for example "45d"). Forever
+// (0) exposes every preset through 365d.
 func availableRanges(retentionDays int) []RangeOption {
-	if retentionDays < 1 {
+	unlimited := retentionDays == retentionForever
+	if !unlimited && retentionDays < 1 {
 		retentionDays = 1
 	}
 	maxSpan := int64(retentionDays) * daySeconds
 	out := make([]RangeOption, 0, len(fixedRanges)+len(dayPresets)+1)
 	for _, r := range fixedRanges {
-		if r.Seconds <= maxSpan {
+		if unlimited || r.Seconds <= maxSpan {
 			out = append(out, r)
 		}
 	}
 	hasFullWindow := false
 	for _, days := range dayPresets {
 		span := int64(days) * daySeconds
-		if span > maxSpan {
+		if !unlimited && span > maxSpan {
 			break
 		}
 		// Avoid duplicating a grid window such as 24h when retention is one day.
@@ -79,11 +81,11 @@ func availableRanges(retentionDays int) []RangeOption {
 			continue
 		}
 		out = append(out, RangeOption{Key: fmt.Sprintf("%dd", days), Label: fmt.Sprintf("%dd", days), Seconds: span})
-		if span == maxSpan {
+		if !unlimited && span == maxSpan {
 			hasFullWindow = true
 		}
 	}
-	if retentionDays > 30 && !hasFullWindow {
+	if !unlimited && retentionDays > 30 && !hasFullWindow {
 		out = append(out, RangeOption{
 			Key:     fmt.Sprintf("%dd", retentionDays),
 			Label:   fmt.Sprintf("%dd", retentionDays),
@@ -117,11 +119,15 @@ func parseRangeKey(key string) (int64, bool) {
 
 // resolveRange turns a requested preset key into a window ending at now. A
 // valid range longer than the retention window is clamped to the full
-// retention window, so stale bookmarks or an older UI still work.
+// retention window, so stale bookmarks or an older UI still work. Forever (0)
+// keeps the requested window without a finite cutoff.
 func resolveRange(key string, retentionDays int, now int64) (label string, since, until int64, ok bool) {
 	span, valid := parseRangeKey(key)
 	if !valid {
 		return "", 0, 0, false
+	}
+	if retentionDays == retentionForever {
+		return key, now - span, now, true
 	}
 	if retentionDays < 1 {
 		retentionDays = 1
@@ -134,14 +140,18 @@ func resolveRange(key string, retentionDays int, now int64) (label string, since
 }
 
 // resolveCustomRange validates and clamps a drag-selected window [from, to].
-// Windows cannot extend past now or before the retention boundary.
+// Windows cannot extend past now or before the retention boundary. Forever (0)
+// has no retention cutoff; windows are clamped to [0, now].
 func resolveCustomRange(from, to int64, retentionDays int, now int64) (int64, int64, bool) {
-	if retentionDays < 1 {
-		retentionDays = 1
-	}
-	earliest := now - int64(retentionDays)*daySeconds
-	if earliest < 0 {
-		earliest = 0
+	var earliest int64
+	if retentionDays != retentionForever {
+		if retentionDays < 1 {
+			retentionDays = 1
+		}
+		earliest = now - int64(retentionDays)*daySeconds
+		if earliest < 0 {
+			earliest = 0
+		}
 	}
 	if to > now {
 		to = now
