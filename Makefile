@@ -1,5 +1,5 @@
 VERSION ?= 0.1.0
-LDFLAGS := -s -w -X main.version=$(VERSION)
+LDFLAGS := -s -w -buildid= -X main.version=$(VERSION)
 GO ?= go
 
 .PHONY: all agents hub build test fmt vet run clean

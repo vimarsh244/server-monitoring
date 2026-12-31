@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -25,8 +24,8 @@ func loadState(path string) (*State, error) {
 	if err != nil {
 		return nil, err
 	}
-	var st State
-	if err := json.Unmarshal(data, &st); err != nil {
+	st, err := decodeState(data)
+	if err != nil {
 		return nil, fmt.Errorf("state file %s is corrupt: %w", path, err)
 	}
 	if st.DeviceID == "" || st.Token == "" || st.HubURL == "" {
@@ -40,10 +39,7 @@ func saveState(path string, st State) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(st, "", "  ")
-	if err != nil {
-		return err
-	}
+	data := encodeState(st)
 	tmp, err := os.CreateTemp(dir, ".agent-*.tmp")
 	if err != nil {
 		return err
