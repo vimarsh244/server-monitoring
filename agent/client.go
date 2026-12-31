@@ -1,15 +1,17 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
+	"crypto/x509"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"strings"
-	"time"
+)
+
+const (
+	statusBadRequest   = 400
+	statusUnauthorized = 401
+	statusForbidden    = 403
 )
 
 type Process struct {
@@ -111,92 +113,77 @@ func (e *apiError) Error() string {
 }
 
 type apiClient struct {
-	baseURL string
-	key     string
-	version string
-	http    *http.Client
+	endpoint *hubEndpoint
+	key      string
+	version  string
+	rootCAs  *x509.CertPool // nil uses the system root pool; tests inject a pool
 }
 
-func newAPIClient(baseURL, key, agentVersion string) *apiClient {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxIdleConns = 2
-	transport.MaxIdleConnsPerHost = 2
-	transport.IdleConnTimeout = 90 * time.Second
-	return &apiClient{
-		baseURL: baseURL,
-		key:     key,
-		version: agentVersion,
-		http: &http.Client{
-			Timeout:   15 * time.Second,
-			Transport: transport,
-		},
+func newAPIClient(baseURL, key, agentVersion string) (*apiClient, error) {
+	ep, _, err := parseEndpoint(baseURL, false)
+	if err != nil {
+		return nil, fmt.Errorf("invalid hub URL %q: %w", baseURL, err)
 	}
+	return &apiClient{
+		endpoint: ep,
+		key:      key,
+		version:  agentVersion,
+	}, nil
 }
 
 func (c *apiClient) enroll(ctx context.Context, meta enrollRequest) (agentConfig, error) {
-	var out agentConfig
-	err := c.do(ctx, http.MethodPost, "/api/agent/enroll", c.key, meta, &out)
-	return out, err
+	payload, err := encodeEnroll(meta)
+	if err != nil {
+		return agentConfig{}, err
+	}
+	data, err := c.do(ctx, "POST", "/api/agent/enroll", c.key, payload)
+	if err != nil {
+		return agentConfig{}, err
+	}
+	out, err := decodeAgentConfig(data)
+	if err != nil {
+		return agentConfig{}, fmt.Errorf("decode hub response: %w", err)
+	}
+	return out, nil
 }
 
 func (c *apiClient) report(ctx context.Context, token string, payload reportPayload) (agentConfig, error) {
-	var out agentConfig
-	err := c.do(ctx, http.MethodPost, "/api/agent/report", token, payload, &out)
-	return out, err
+	body, err := encodeReport(payload)
+	if err != nil {
+		return agentConfig{}, err
+	}
+	data, err := c.do(ctx, "POST", "/api/agent/report", token, body)
+	if err != nil {
+		return agentConfig{}, err
+	}
+	out, err := decodeAgentConfig(data)
+	if err != nil {
+		return agentConfig{}, fmt.Errorf("decode hub response: %w", err)
+	}
+	return out, nil
 }
 
-func (c *apiClient) do(ctx context.Context, method, path, bearer string, body any, out any) error {
-	var reader io.Reader
-	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
-			return err
-		}
-		reader = bytes.NewReader(b)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
+func (c *apiClient) do(ctx context.Context, method, path, bearer string, payload []byte) ([]byte, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, clientTimeout)
+	defer cancel()
+	status, data, err := c.roundTrip(reqCtx, method, path, bearer, payload)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+bearer)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "vitals-agent/"+c.version)
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
-	if err != nil {
-		return fmt.Errorf("read hub response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := ""
-		var e struct {
-			Error string `json:"error"`
-		}
-		if json.Unmarshal(data, &e) == nil {
-			msg = e.Error
-		}
+	if status < 200 || status >= 300 {
+		msg := decodeErrorField(data)
 		if msg == "" {
 			msg = strings.TrimSpace(string(data))
 		}
 		if len(msg) > 200 {
 			msg = msg[:200]
 		}
-		return &apiError{Status: resp.StatusCode, Message: msg}
+		return nil, &apiError{Status: status, Message: msg}
 	}
-	if out != nil {
-		if err := json.Unmarshal(data, out); err != nil {
-			return fmt.Errorf("decode hub response: %w", err)
-		}
-	}
-	return nil
+	return data, nil
 }
 
 func isAuthRefusal(err error) bool {
 	var ae *apiError
-	return errors.As(err, &ae) && (ae.Status == http.StatusUnauthorized || ae.Status == http.StatusForbidden)
+	return errors.As(err, &ae) && (ae.Status == statusUnauthorized || ae.Status == statusForbidden)
 }

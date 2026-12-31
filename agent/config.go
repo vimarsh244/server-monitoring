@@ -3,11 +3,10 @@ package main
 import (
 	"bufio"
 	"errors"
-	"flag"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -22,30 +21,102 @@ type Config struct {
 	ShowVer    bool
 }
 
+var errHelp = errors.New("flag: help requested")
+
+const usageText = `Usage of vitals-agent:
+  -config string
+        path to an optional KEY=VALUE config file
+  -key string
+        enrollment key (AGENT_KEY on the hub)
+  -name string
+        machine name shown on the dashboard
+  -once
+        collect and send one report, then exit
+  -state string
+        path to the credential state file
+  -url string
+        hub base URL, e.g. https://monitor.example.com
+  -version
+        print version and exit
+`
+
 // loadConfig merges command-line flags, environment variables and an optional
 // KEY=VALUE config file. Precedence: flags > environment > config file.
 func loadConfig(args []string) (Config, error) {
-	fs := flag.NewFlagSet("vitals-agent", flag.ContinueOnError)
-	fs.SetOutput(os.Stdout)
-
 	var flagURL, flagKey, flagName, flagState, flagConfig string
 	var flagOnce, flagVersion bool
-	fs.StringVar(&flagURL, "url", "", "hub base URL, e.g. https://monitor.example.com")
-	fs.StringVar(&flagKey, "key", "", "enrollment key (AGENT_KEY on the hub)")
-	fs.StringVar(&flagName, "name", "", "machine name shown on the dashboard")
-	fs.StringVar(&flagState, "state", "", "path to the credential state file")
-	fs.StringVar(&flagConfig, "config", "", "path to an optional KEY=VALUE config file")
-	fs.BoolVar(&flagOnce, "once", false, "collect and send one report, then exit")
-	fs.BoolVar(&flagVersion, "version", false, "print version and exit")
-	if err := fs.Parse(args); err != nil {
-		return Config{}, err
+	set := map[string]bool{}
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if len(arg) < 2 || arg[0] != '-' {
+			break // positional arguments stop flag parsing
+		}
+		name := arg[1:]
+		if strings.HasPrefix(name, "-") {
+			name = name[1:]
+		}
+		if name == "" || name[0] == '-' || name[0] == '=' {
+			return Config{}, fmt.Errorf("bad flag syntax: %s", arg)
+		}
+		value := ""
+		hasValue := false
+		if eq := strings.IndexByte(name, '='); eq >= 0 {
+			value = name[eq+1:]
+			name = name[:eq]
+			hasValue = true
+		}
+		if name == "h" || name == "help" {
+			_, _ = os.Stdout.WriteString(usageText)
+			return Config{}, errHelp
+		}
+		switch name {
+		case "url", "key", "name", "state", "config":
+			if !hasValue {
+				if i+1 >= len(args) {
+					return Config{}, fmt.Errorf("flag needs an argument: -%s", name)
+				}
+				i++
+				value = args[i]
+			}
+			switch name {
+			case "url":
+				flagURL = value
+			case "key":
+				flagKey = value
+			case "name":
+				flagName = value
+			case "state":
+				flagState = value
+			case "config":
+				flagConfig = value
+			}
+			set[name] = true
+		case "once", "version":
+			b := true
+			if hasValue {
+				parsed, err := strconv.ParseBool(value)
+				if err != nil {
+					return Config{}, fmt.Errorf("invalid boolean value %q for -%s", value, name)
+				}
+				b = parsed
+			}
+			if name == "once" {
+				flagOnce = b
+			} else {
+				flagVersion = b
+			}
+			set[name] = true
+		default:
+			return Config{}, fmt.Errorf("flag provided but not defined: -%s", name)
+		}
 	}
 	if flagVersion {
 		return Config{ShowVer: true}, nil
 	}
-
-	set := map[string]bool{}
-	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 
 	configPath := flagConfig
 	if configPath == "" {
@@ -99,8 +170,7 @@ func (c *Config) validate() error {
 	if c.HubURL == "" {
 		return errors.New("hub URL is required (--url, VITALS_URL or VITALS_URL= in the config file)")
 	}
-	u, err := url.Parse(c.HubURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if _, _, err := parseEndpoint(c.HubURL, false); err != nil {
 		return fmt.Errorf("hub URL %q must start with http:// or https:// and include a host", c.HubURL)
 	}
 	c.HubURL = strings.TrimRight(c.HubURL, "/")

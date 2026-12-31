@@ -3,13 +3,11 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
-	"log/slog"
-	"net/http"
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -20,7 +18,7 @@ var version = "0.1.0"
 func main() {
 	cfg, err := loadConfig(os.Args[1:])
 	if err != nil {
-		if errors.Is(err, flag.ErrHelp) {
+		if errors.Is(err, errHelp) {
 			os.Exit(0)
 		}
 		fmt.Fprintf(os.Stderr, "vitals-agent: %v\n", err)
@@ -30,7 +28,7 @@ func main() {
 		fmt.Printf("vitals-agent %s\n", version)
 		return
 	}
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger := newAgentLogger(os.Stderr)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -40,8 +38,11 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, cfg Config, logger *slog.Logger) error {
-	client := newAPIClient(cfg.HubURL, cfg.Key, version)
+func run(ctx context.Context, cfg Config, logger *agentLogger) error {
+	client, err := newAPIClient(cfg.HubURL, cfg.Key, version)
+	if err != nil {
+		return err
+	}
 
 	st, err := loadState(cfg.StatePath)
 	if err != nil {
@@ -95,7 +96,7 @@ func run(ctx context.Context, cfg Config, logger *slog.Logger) error {
 				return nil
 			}
 			var ae *apiError
-			if errors.As(err, &ae) && ae.Status == http.StatusUnauthorized {
+			if errors.As(err, &ae) && ae.Status == statusUnauthorized {
 				return fmt.Errorf("hub rejected this machine's token (%s). If the machine was removed or the hub database was reset, delete %s and restart the agent to enroll again", ae.Message, cfg.StatePath)
 			}
 			logger.Warn("report failed; will retry", "err", err, "retry_in", retryBackoff.String())
@@ -119,9 +120,9 @@ func run(ctx context.Context, cfg Config, logger *slog.Logger) error {
 		}
 		if resp.ConfigVersion != lastConfigVersion {
 			if lastConfigVersion == -1 {
-				logger.Info("connected", "device", st.Name, "id", st.DeviceID, "interval", fmt.Sprintf("%ds", newInterval), "config_version", resp.ConfigVersion)
+				logger.Info("connected", "device", st.Name, "id", st.DeviceID, "interval", strconv.Itoa(newInterval)+"s", "config_version", resp.ConfigVersion)
 			} else {
-				logger.Info("config updated from hub", "interval", fmt.Sprintf("%ds", newInterval), "config_version", resp.ConfigVersion)
+				logger.Info("config updated from hub", "interval", strconv.Itoa(newInterval)+"s", "config_version", resp.ConfigVersion)
 			}
 			lastConfigVersion = resp.ConfigVersion
 		}
@@ -135,7 +136,7 @@ func run(ctx context.Context, cfg Config, logger *slog.Logger) error {
 	}
 }
 
-func enrollWithRetry(ctx context.Context, client *apiClient, cfg Config, logger *slog.Logger) (State, error) {
+func enrollWithRetry(ctx context.Context, client *apiClient, cfg Config, logger *agentLogger) (State, error) {
 	meta := enrollRequest{
 		Name:         cfg.Name,
 		OS:           osName(),
@@ -162,7 +163,7 @@ func enrollWithRetry(ctx context.Context, client *apiClient, cfg Config, logger 
 			return State{}, ctx.Err()
 		}
 		var ae *apiError
-		if errors.As(err, &ae) && (ae.Status == http.StatusUnauthorized || ae.Status == http.StatusForbidden || ae.Status == http.StatusBadRequest) {
+		if errors.As(err, &ae) && (ae.Status == statusUnauthorized || ae.Status == statusForbidden || ae.Status == statusBadRequest) {
 			return State{}, fmt.Errorf("enrollment was refused by the hub: %s (check VITALS_KEY and VITALS_NAME)", ae.Message)
 		}
 		logger.Warn("enrollment failed; retrying", "err", err, "retry_in", backoff.String())

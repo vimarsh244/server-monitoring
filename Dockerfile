@@ -15,10 +15,10 @@ COPY . .
 # binaries into the hub. That is what lets /install.sh work without GitHub
 # releases or any external download host.
 RUN mkdir -p server/agentbin && \
-    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o server/agentbin/vitals-agent-linux-amd64 ./agent && \
-    CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o server/agentbin/vitals-agent-linux-arm64 ./agent && \
-    CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o server/agentbin/vitals-agent-linux-armv7 ./agent && \
-    CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/vitals ./server
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -buildid= -X main.version=${VERSION}" -o server/agentbin/vitals-agent-linux-amd64 ./agent && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -buildid= -X main.version=${VERSION}" -o server/agentbin/vitals-agent-linux-arm64 ./agent && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags "-s -w -buildid= -X main.version=${VERSION}" -o server/agentbin/vitals-agent-linux-armv7 ./agent && \
+    CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -buildid= -X main.version=${VERSION}" -o /out/vitals ./server
 
 # ---------- runtime ----------
 FROM alpine:3.23
