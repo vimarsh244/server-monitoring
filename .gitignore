@@ -1,0 +1,17 @@
+# Build output
+/bin/
+/server/agentbin/vitals-agent-linux-*
+*.test
+coverage.out
+
+# Local runtime data & secrets
+/data/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+
+# Tooling
+node_modules/
+.DS_Store
