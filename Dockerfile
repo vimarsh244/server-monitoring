@@ -27,7 +27,7 @@ FROM alpine:3.23
 RUN apk add --no-cache ca-certificates tzdata sqlite && \
     addgroup -S -g 10001 vitals && \
     adduser -S -D -H -u 10001 -G vitals vitals && \
-    install -d -m 0700 -o vitals -g vitals /data
+    mkdir -p /data && chown vitals:vitals /data && chmod 0700 /data
 
 WORKDIR /app
 COPY --from=build /out/vitals /usr/local/bin/vitals
