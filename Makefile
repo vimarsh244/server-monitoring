@@ -32,9 +32,11 @@ vet:
 # Local development hub. Override the defaults with your own environment.
 run:
 	@mkdir -p data
+	@chmod 700 data
 	ADMIN_PASSWORD="$${ADMIN_PASSWORD:-dev-admin-password-123}" \
 	COOKIE_SECURE="$${COOKIE_SECURE:-false}" \
 	TRUST_PROXY="$${TRUST_PROXY:-auto}" \
+	LISTEN_ADDR="$${LISTEN_ADDR:-127.0.0.1:8080}" \
 	VITALS_DB="$${VITALS_DB:-./data/vitals.db}" \
 	./bin/vitals
 

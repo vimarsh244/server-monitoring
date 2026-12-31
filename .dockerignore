@@ -1,4 +1,5 @@
 .git
+.github
 .gitignore
 .env
 .env.*
@@ -10,5 +11,8 @@ server/agentbin
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
+*.state.json
+agent.conf
 node_modules
 .DS_Store

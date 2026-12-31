@@ -5,28 +5,104 @@ on:
     branches: [main]
   pull_request:
 
+# The workflow only reads the repository. Pin the token to read-only and do
+# not leave checkout credentials in .git/config where build/test steps could
+# read them.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Latest patch of the minimum supported Go (go.mod's go directive is
+        # 1.26.0, which would otherwise pin CI to the unpatched 1.26.0) and the
+        # newer release used by the Docker build stage.
+        go-version: ['1.26.x', '1.27.x']
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version-file: go.mod
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go-version }}
+          check-latest: true
           cache: true
       - name: Vet
         run: go vet ./...
-      - name: Test
-        run: go test ./...
+      - name: Install govulncheck
+        if: matrix.go-version == '1.27.x'
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+      - name: Vulnerability scan
+        if: matrix.go-version == '1.27.x'
+        run: $(go env GOPATH)/bin/govulncheck ./...
+      - name: Test (race)
+        run: go test -race ./...
+      - name: Shell syntax
+        if: matrix.go-version == '1.27.x'
+        run: sh -n docker-entrypoint.sh server/web/install.sh
 
   docker:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate Compose files
+        env:
+          ADMIN_PASSWORD: ci-compose-password-123
+        run: docker compose -f docker-compose.yml -f docker-compose.local.yml config --quiet
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: false
+          load: true
           tags: vitals:ci
+      - name: Smoke test hardened container
+        run: |
+          set -euo pipefail
+          docker run --detach --name vitals-ci \
+            --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --publish 127.0.0.1::8080 \
+            --env ADMIN_PASSWORD=ci-smoke-password-123 \
+            vitals:ci
+          cleanup() {
+            docker logs vitals-ci >&2 || true
+            docker rm -f vitals-ci >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          port="$(docker port vitals-ci 8080/tcp | head -n1 | awk -F: '{print $NF}')"
+          ok=0
+          for _ in $(seq 1 30); do
+            if curl -fsS "http://127.0.0.1:${port}/healthz" >/dev/null 2>&1; then
+              ok=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ok" != 1 ]; then
+            echo "hub did not become healthy in time" >&2
+            exit 1
+          fi
+          curl -fsS "http://127.0.0.1:${port}/healthz"
+          # Login creates a session row, proving /data is writable on a read-only rootfs.
+          curl -fsS -X POST -H 'Content-Type: application/json' \
+            --data '{"password":"ci-smoke-password-123"}' \
+            "http://127.0.0.1:${port}/api/auth/login"
+          test "$(docker inspect -f '{{.Config.User}}' vitals:ci)" = "10001:10001"
+          test "$(docker exec vitals-ci id -u)" = "10001"
+          test "$(docker exec vitals-ci sh -c "awk '/^CapBnd:/ {print \$2}' /proc/self/status")" = "0000000000000000"
+          ! docker exec vitals-ci touch /app/read-only-check 2>/dev/null

@@ -11,6 +11,7 @@ import (
 )
 
 func TestLoadConfigFlagFormsAndPrecedence(t *testing.T) {
+	isolateConfigEnv(t)
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "agent.conf")
 	content := "VITALS_URL=https://from-file.example.com\nVITALS_KEY=file-key-123456\nVITALS_NAME=file-name\n"
