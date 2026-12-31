@@ -6,15 +6,30 @@ services:
         VERSION: ${VERSION:-0.1.0}
     image: vitals:local
     restart: unless-stopped
-    ports:
-      - "8080:8080"
     environment:
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env (at least 8 characters)}
-      AGENT_KEY: ${AGENT_KEY:?Set AGENT_KEY in .env (at least 16 characters)}
-      SESSION_SECRET: ${SESSION_SECRET:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env (at least 12 characters)}
       COOKIE_SECURE: ${COOKIE_SECURE:-auto}
+      TRUST_PROXY: ${TRUST_PROXY:-auto}
     volumes:
       - vitals-data:/data
+    # No host port is published here. Coolify's Traefik (or your own reverse
+    # proxy on the same Docker network) reaches vitals:8080 directly, so there
+    # is no host-port conflict. For direct local access use:
+    #   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build
+    expose:
+      - "8080"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
 
 volumes:
   vitals-data:

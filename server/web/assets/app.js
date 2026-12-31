@@ -41,8 +41,14 @@ function icon(name, extra = '') {
 }
 
 /* ---------- constants ---------- */
-const RANGES = ['15m', '1h', '6h', '24h', '7d', '30d'];
-const RANGE_REFRESH = { '15m': 10000, '1h': 10000, '6h': 10000, '24h': 30000, '7d': 60000, '30d': 60000 };
+const DEFAULT_RANGES = [
+  { key: '15m', label: '15m', seconds: 900 },
+  { key: '1h', label: '1h', seconds: 3600 },
+  { key: '6h', label: '6h', seconds: 21600 },
+  { key: '24h', label: '24h', seconds: 86400 },
+  { key: '7d', label: '7d', seconds: 604800 },
+  { key: '30d', label: '30d', seconds: 2592000 },
+];
 const METRIC_ORDER = ['cpu', 'mem', 'disk'];
 const METRICS = {
   cpu: { label: 'CPU', color: '#2e7d5b' },
@@ -60,7 +66,11 @@ const state = {
   route: { name: 'boot' },
   deviceId: null,
   deviceData: null,
-  seriesRange: '1h',
+  seriesRange: '1h', // preset key from state.ranges, or 'custom' while zoomed
+  customWindow: null, // {from, to} unix seconds when zoomed
+  lastPresetRange: '1h', // preset to restore when zoom is reset
+  ranges: DEFAULT_RANGES,
+  viewSpan: 3600,
   metrics: { cpu: true, mem: true, disk: true },
   procTab: 'cpu',
   settings: null,
@@ -164,18 +174,48 @@ function fmtDate(ts) {
   }
 }
 
-function fmtTipTime(ts, range) {
+function fmtTipTime(ts, spanSeconds) {
   const d = new Date(ts * 1000);
-  if (range === '24h' || range === '7d' || range === '30d') {
-    return `${d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} · ${d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false })}`;
+  const time = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
+  if (spanSeconds > 86400) {
+    return `${d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} · ${time}`;
   }
   return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 }
 
-function fmtAxisTime(ts, range) {
+function fmtAxisTime(ts, spanSeconds) {
   const d = new Date(ts * 1000);
-  if (range === '7d' || range === '30d') return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-  return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
+  if (spanSeconds > 4 * 86400) {
+    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  }
+  const time = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
+  if (spanSeconds > 86400) {
+    return `${d.toLocaleDateString(undefined, { weekday: 'short' })} ${time}`;
+  }
+  return time;
+}
+
+function fmtWindowLong(from, to) {
+  const a = new Date(from * 1000);
+  const b = new Date(to * 1000);
+  const dateOpts = { month: 'short', day: 'numeric', year: 'numeric' };
+  const timeOpts = { hour: '2-digit', minute: '2-digit', hour12: false };
+  const sameDay = a.toDateString() === b.toDateString();
+  if (sameDay) {
+    return `${a.toLocaleDateString(undefined, dateOpts)}, ${a.toLocaleTimeString(undefined, timeOpts)} – ${b.toLocaleTimeString(undefined, timeOpts)}`;
+  }
+  return `${a.toLocaleDateString(undefined, dateOpts)} ${a.toLocaleTimeString(undefined, timeOpts)} – ${b.toLocaleDateString(undefined, dateOpts)} ${b.toLocaleTimeString(undefined, timeOpts)}`;
+}
+
+function fmtWindowShort(from, to) {
+  const a = new Date(from * 1000);
+  const b = new Date(to * 1000);
+  const dateOpts = { month: 'short', day: 'numeric' };
+  const timeOpts = { hour: '2-digit', minute: '2-digit', hour12: false };
+  if (a.toDateString() === b.toDateString()) {
+    return `${a.toLocaleDateString(undefined, dateOpts)} ${a.toLocaleTimeString(undefined, timeOpts)} – ${b.toLocaleTimeString(undefined, timeOpts)}`;
+  }
+  return `${a.toLocaleDateString(undefined, dateOpts)} – ${b.toLocaleDateString(undefined, dateOpts)}`;
 }
 
 function serverNow() {
@@ -264,13 +304,39 @@ async function fetchOverview() {
   return data;
 }
 
-async function loadDevice(id, range, seq) {
-  const data = await api(`/api/devices/${encodeURIComponent(id)}?range=${encodeURIComponent(range)}`);
+function deviceQuery() {
+  if (state.seriesRange === 'custom' && state.customWindow) {
+    const params = new URLSearchParams({ from: String(state.customWindow.from), to: String(state.customWindow.to) });
+    return `?${params.toString()}`;
+  }
+  return `?range=${encodeURIComponent(state.seriesRange)}`;
+}
+
+async function loadDevice(id, seq) {
+  const data = await api(`/api/devices/${encodeURIComponent(id)}${deviceQuery()}`);
   if (seq != null && seq !== state.routeSeq) return false;
   state.version = data.version || state.version;
   applyServerTime(data.server_time);
   state.deviceData = data;
+  if (Array.isArray(data.ranges) && data.ranges.length) state.ranges = data.ranges;
+  const series = data.series || {};
+  state.viewSpan = Math.max(1, (Number(series.until) || 0) - (Number(series.since) || 0)) || 3600;
+  if (series.range === 'custom') {
+    state.seriesRange = 'custom';
+    state.customWindow = { from: Number(series.since), to: Number(series.until) };
+  } else {
+    state.seriesRange = series.range || '1h';
+    state.customWindow = null;
+    state.lastPresetRange = state.seriesRange;
+  }
   return true;
+}
+
+function refreshMsForView() {
+  const span = state.viewSpan || 3600;
+  if (span <= 6 * 3600) return 10000;
+  if (span <= 24 * 3600) return 30000;
+  return 60000;
 }
 
 /* ---------- timers / tickers ---------- */
@@ -385,6 +451,12 @@ function initChart() {
       const pending = data && data.device && data.device.status === 'pending';
       const offline = data && data.device && data.device.status === 'offline';
       canvas.innerHTML = `<div class="chart-empty">${icon('activity')}<strong>${pending ? 'Waiting for the first report' : 'No reports in this window'}</strong><span>${pending ? 'As soon as the agent checks in, history starts to fill in here.' : offline ? 'This machine has been quiet. Try a wider range to see its earlier activity.' : 'There is no history for the selected window yet.'}</span></div>`;
+      wrap.onpointerdown = null;
+      wrap.onpointermove = null;
+      wrap.onpointerup = null;
+      wrap.onpointercancel = null;
+      wrap.onpointerleave = null;
+      wrap.ondblclick = null;
       return;
     }
 
@@ -426,7 +498,7 @@ function initChart() {
       const ts = since + (span * i) / (tickCount - 1);
       const tx = pad.l + (plotW * i) / (tickCount - 1);
       const anchor = i === 0 ? 'start' : i === tickCount - 1 ? 'end' : 'middle';
-      parts.push(`<text class="chart-axis-text" x="${tx.toFixed(1)}" y="${H - 6}" text-anchor="${anchor}">${esc(fmtAxisTime(ts, state.seriesRange))}</text>`);
+      parts.push(`<text class="chart-axis-text" x="${tx.toFixed(1)}" y="${H - 6}" text-anchor="${anchor}">${esc(fmtAxisTime(ts, span))}</text>`);
     }
 
     if (state.metrics.cpu) {
@@ -461,6 +533,7 @@ function initChart() {
     });
 
     parts.push(`<rect x="${pad.l}" y="${pad.t}" width="${plotW}" height="${plotH}" fill="transparent"></rect>`);
+    parts.push(`<rect id="chart-select" class="chart-select" x="${pad.l}" y="${pad.t}" width="0" height="${plotH}" visibility="hidden"></rect>`);
     parts.push(`<line id="chart-cross" class="chart-cross" x1="0" x2="0" y1="${pad.t}" y2="${pad.t + plotH}" visibility="hidden"></line>`);
     activeKeys.forEach((k) => {
       parts.push(`<circle class="chart-marker-${k}" cx="0" cy="0" r="4.3" fill="#ffffff" stroke="${METRICS[k].color}" stroke-width="2.2" visibility="hidden"></circle>`);
@@ -469,6 +542,14 @@ function initChart() {
 
     canvas.innerHTML = parts.join('');
     const cross = canvas.querySelector('#chart-cross');
+    const selRect = canvas.querySelector('#chart-select');
+    const hintEl = document.querySelector('.chart-hint');
+    const baseHint = hintEl ? hintEl.textContent : '';
+    let drag = null;
+
+    const restoreHint = () => {
+      if (hintEl && hintEl.textContent !== baseHint) hintEl.textContent = baseHint;
+    };
 
     const hide = () => {
       tip.classList.remove('show');
@@ -514,7 +595,7 @@ function initChart() {
       const rows = activeKeys
         .map((k) => `<div class="tt-row"><span class="tt-name"><span class="tt-dot ${k}"></span>${METRICS[k].label}</span><span class="tt-val">${fmt1(p[k])}%</span></div>`)
         .join('');
-      tip.innerHTML = `<div class="tt-time">${esc(fmtTipTime(p.t, state.seriesRange))}</div>${rows}`;
+      tip.innerHTML = `<div class="tt-time">${esc(fmtTipTime(p.t, span))}</div>${rows}`;
       tip.classList.add('show');
       const tw = tip.offsetWidth || 160;
       let left = cx + 14;
@@ -523,9 +604,79 @@ function initChart() {
       tip.style.left = `${Math.round(left)}px`;
     };
 
-    wrap.onpointermove = show;
-    wrap.onpointerdown = show;
-    wrap.onpointerleave = hide;
+    const pxAt = (ev) => ev.clientX - wrap.getBoundingClientRect().left;
+    const plotX = (px) => clamp(px, pad.l, W - pad.r);
+    const timeAt = (px) => since + ((plotX(px) - pad.l) / plotW) * span;
+
+    const endDrag = (ev, cancelled) => {
+      if (!drag || drag.pointerId !== ev.pointerId) return;
+      const d = drag;
+      drag = null;
+      try {
+        wrap.releasePointerCapture(ev.pointerId);
+      } catch (e) {
+        /* ignore */
+      }
+      if (selRect) selRect.setAttribute('visibility', 'hidden');
+      restoreHint();
+      if (cancelled) return;
+      if (!d.active) {
+        show(ev);
+        return;
+      }
+      const endX = pxAt(ev);
+      const x1 = plotX(Math.min(d.startX, endX));
+      const x2 = plotX(Math.max(d.startX, endX));
+      if (x2 - x1 < 8) return;
+      const fromT = Math.round(since + ((x1 - pad.l) / plotW) * span);
+      const toT = Math.round(since + ((x2 - pad.l) / plotW) * span);
+      if (toT - fromT < 30) return;
+      if (fromT <= since && toT >= until) return;
+      applyZoom(fromT, toT);
+    };
+
+    wrap.onpointerdown = (ev) => {
+      if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+      const px = pxAt(ev);
+      if (px < pad.l || px > W - pad.r) return;
+      drag = { startX: px, pointerId: ev.pointerId, active: false };
+      try {
+        wrap.setPointerCapture(ev.pointerId);
+      } catch (e) {
+        /* ignore */
+      }
+    };
+    wrap.onpointermove = (ev) => {
+      const px = pxAt(ev);
+      if (drag && drag.pointerId === ev.pointerId) {
+        if (!drag.active && Math.abs(px - drag.startX) >= 6) {
+          drag.active = true;
+          hide();
+        }
+        if (drag.active) {
+          const a = plotX(Math.min(drag.startX, px));
+          const b = plotX(Math.max(drag.startX, px));
+          if (selRect) {
+            selRect.setAttribute('x', a.toFixed(1));
+            selRect.setAttribute('width', Math.max(0, b - a).toFixed(1));
+            selRect.setAttribute('visibility', 'visible');
+          }
+          if (hintEl) hintEl.textContent = `Release to zoom · ${fmtWindowShort(timeAt(a), timeAt(b))}`;
+          if (ev.cancelable) ev.preventDefault();
+          return;
+        }
+        return;
+      }
+      show(ev);
+    };
+    wrap.onpointerup = (ev) => endDrag(ev, false);
+    wrap.onpointercancel = (ev) => endDrag(ev, true);
+    wrap.onpointerleave = () => {
+      if (!drag) hide();
+    };
+    wrap.ondblclick = () => {
+      if (state.seriesRange === 'custom') resetZoom();
+    };
   };
 
   draw();
@@ -861,7 +1012,13 @@ function renderDevicePage() {
         metricCard('m-load', 'Load average', 'gauge', '—', offline ? 'No data in the retention window' : 'Waiting for the first report', 0, false),
       ].join('');
 
-  const rangeButtons = RANGES.map((r) => `<button type="button" class="${state.seriesRange === r ? 'active' : ''}" data-action="range" data-range="${r}" aria-pressed="${state.seriesRange === r}">${r}</button>`).join('');
+  const zoomed = state.seriesRange === 'custom' && !!state.customWindow;
+  const rangeButtons = state.ranges
+    .map((r) => `<button type="button" class="${!zoomed && state.seriesRange === r.key ? 'active' : ''}" data-action="range" data-range="${esc(r.key)}" aria-pressed="${!zoomed && state.seriesRange === r.key}" title="Last ${esc(r.label)}">${esc(r.label)}</button>`)
+    .join('');
+  const zoomBar = zoomed
+    ? `<div class="zoom-bar"><span class="zoom-label">Zoomed to ${esc(fmtWindowLong(state.customWindow.from, state.customWindow.to))}</span><button type="button" class="link-btn" data-action="reset-zoom">${icon('x', 'icon-xs')} Reset zoom</button></div>`
+    : '';
   const toggles = METRIC_ORDER.map((k) => `<button type="button" class="mtoggle${state.metrics[k] ? '' : ' off'}" data-action="metric-toggle" data-metric="${k}" aria-pressed="${state.metrics[k]}"><span class="mdot"></span>${METRICS[k].label}</button>`).join('');
   const procTabs = `<div class="seg seg-sm" role="tablist" aria-label="Process ordering"><button type="button" class="${state.procTab === 'cpu' ? 'active' : ''}" data-action="proc-tab" data-tab="cpu" role="tab" aria-selected="${state.procTab === 'cpu'}">By CPU</button><button type="button" class="${state.procTab === 'mem' ? 'active' : ''}" data-action="proc-tab" data-tab="mem" role="tab" aria-selected="${state.procTab === 'mem'}">By memory</button></div>`;
 
@@ -881,6 +1038,13 @@ function renderDevicePage() {
     .map(([k, v, mono]) => `<div class="info-row"><dt>${k}</dt><dd${mono ? ' class="mono"' : ''}>${v}</dd></div>`)
     .join('');
 
+  const pendingBanner = d.status === 'pending'
+    ? `<div class="pending-banner">
+        <div><strong>Waiting for the first report</strong><p>Run the install command for ${esc(d.name)} on the machine and paste its enrollment key when prompted. Generating a new command replaces the old key and revokes any previous agent token.</p></div>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="install-command-existing" data-device-id="${esc(d.id)}">${icon('terminal', 'icon-xs')} Generate install command</button>
+      </div>`
+    : '';
+
   view.innerHTML = `
   <a class="back-link" href="/" data-link>${icon('arrowLeft', 'icon-xs')} All machines</a>
   <div class="detail-head">
@@ -897,6 +1061,7 @@ function renderDevicePage() {
       <button type="button" class="btn btn-secondary btn-sm btn-icon-only btn-danger-ghost" data-action="remove-device" aria-label="Remove ${esc(d.name)}" title="Remove machine">${icon('trash', 'icon-sm')}</button>
     </div>
   </div>
+  ${pendingBanner}
 
   <section class="metric-cards" aria-label="Latest metrics">${cards}</section>
 
@@ -906,12 +1071,13 @@ function renderDevicePage() {
         <h2 class="panel-title" id="activity-title">Activity</h2>
         <p class="chart-sub">CPU, memory and disk utilization${offline ? ' · last known values' : ''}</p>
       </div>
-      <div class="seg" role="group" aria-label="Time range">${rangeButtons}</div>
+      <div class="seg range-seg" role="group" aria-label="Time range">${rangeButtons}</div>
     </div>
     <div class="chart-toolbar">
       <div class="metric-toggles" role="group" aria-label="Visible metrics">${toggles}</div>
-      <span class="chart-hint">Hover or tap for exact values</span>
+      <span class="chart-hint">${zoomed ? 'Drag to zoom further · double-click to reset' : 'Hover for values · drag to zoom'}</span>
     </div>
+    ${zoomBar}
     <div class="chart-wrap" id="chart-wrap">
       <div class="chart-canvas" id="chart-canvas"></div>
       <div class="chart-tooltip" id="chart-tip" role="status" aria-live="off"></div>
@@ -1204,7 +1370,7 @@ async function submitLogin(form) {
 
 async function logout() {
   try {
-    await api('/api/auth/logout', { method: 'POST', redirectOn401: false });
+    await api('/api/auth/logout', { method: 'POST', body: {}, redirectOn401: false });
   } catch (e) {
     // Even if the hub is unreachable, clear the local view.
   }
@@ -1253,7 +1419,7 @@ async function deviceRefreshTick() {
   const seq = state.routeSeq;
   const id = state.route.id;
   try {
-    const ok = await loadDevice(id, state.seriesRange, seq);
+    const ok = await loadDevice(id, seq);
     if (!ok || seq !== state.routeSeq || state.route.name !== 'device' || state.route.id !== id) return;
     setSyncTime();
     renderDevicePage();
@@ -1268,32 +1434,80 @@ async function deviceRefreshTick() {
 function startDeviceTimers() {
   // Only resets intervals; the chart's ResizeObserver belongs to the current view.
   clearTimers();
-  startTimer(deviceRefreshTick, RANGE_REFRESH[state.seriesRange] || 10000);
+  startTimer(deviceRefreshTick, refreshMsForView());
+}
+
+function syncRangeButtons() {
+  document.querySelectorAll('.seg [data-action="range"]').forEach((b) => {
+    const active = state.seriesRange === b.dataset.range;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
 }
 
 async function changeRange(range) {
-  if (!state.deviceData || range === state.seriesRange || !RANGES.includes(range)) return;
+  if (!state.deviceData) return;
+  if (!state.ranges.some((r) => r.key === range)) return;
+  if (state.seriesRange === range && !state.customWindow) return;
   const seq = state.routeSeq;
-  const prev = state.seriesRange;
+  const prev = { range: state.seriesRange, custom: state.customWindow, lastPreset: state.lastPresetRange };
   state.seriesRange = range;
-  document.querySelectorAll('.seg [data-action="range"]').forEach((b) => {
-    const on = b.dataset.range === range;
-    b.classList.toggle('active', on);
-    b.setAttribute('aria-pressed', on ? 'true' : 'false');
-  });
+  state.customWindow = null;
+  state.lastPresetRange = range;
+  syncRangeButtons();
   try {
-    const ok = await loadDevice(state.deviceData.device.id, range, seq);
+    const ok = await loadDevice(state.deviceData.device.id, seq);
     if (!ok || seq !== state.routeSeq) return;
     setSyncTime();
     renderDevicePage();
     startDeviceTimers();
   } catch (err) {
     if (seq !== state.routeSeq || err.status === 401) return;
-    state.seriesRange = prev;
-    renderDevicePage();
-    startDeviceTimers();
+    state.seriesRange = prev.range;
+    state.customWindow = prev.custom;
+    state.lastPresetRange = prev.lastPreset;
+    try {
+      await loadDevice(state.deviceData.device.id, seq);
+    } catch (e) {
+      /* keep previous view */
+    }
+    if (seq === state.routeSeq) {
+      renderDevicePage();
+      startDeviceTimers();
+    }
     showToast(err.message || 'Could not load that range.', true);
   }
+}
+
+async function applyZoom(fromSec, toSec) {
+  if (!state.deviceData) return;
+  const seq = state.routeSeq;
+  const prev = { range: state.seriesRange, custom: state.customWindow, lastPreset: state.lastPresetRange };
+  state.seriesRange = 'custom';
+  state.customWindow = { from: Math.round(fromSec), to: Math.round(toSec) };
+  try {
+    const ok = await loadDevice(state.deviceData.device.id, seq);
+    if (!ok || seq !== state.routeSeq) return;
+    setSyncTime();
+    renderDevicePage();
+    startDeviceTimers();
+  } catch (err) {
+    if (seq !== state.routeSeq || err.status === 401) return;
+    state.seriesRange = prev.range;
+    state.customWindow = prev.custom;
+    state.lastPresetRange = prev.lastPreset;
+    if (state.route.name === 'device') {
+      renderDevicePage();
+      startDeviceTimers();
+    }
+    showToast(err.message || 'Could not zoom to that window.', true);
+  }
+}
+
+async function resetZoom() {
+  if (!state.deviceData || state.seriesRange !== 'custom') return;
+  const target = state.ranges.some((r) => r.key === state.lastPresetRange) ? state.lastPresetRange : '1h';
+  await changeRange(target);
 }
 
 /* ---------- modals ---------- */
@@ -1334,10 +1548,6 @@ function closeModal(silent = false) {
   if (!wasOpen) state.lastFocus = null;
 }
 
-function shellQuote(value) {
-  return `'${String(value).replace(/'/g, "'\"'\"'")}'`;
-}
-
 async function copyText(text) {
   try {
     if (navigator.clipboard && window.isSecureContext) {
@@ -1362,8 +1572,36 @@ async function copyText(text) {
   }
 }
 
+function isLoopbackHost(hostname) {
+  const h = (hostname || '').toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]' || h.endsWith('.localhost');
+}
+
+function insecureOriginNote() {
+  if (window.location.protocol === 'http:' && !isLoopbackHost(window.location.hostname)) {
+    return `<div class="modal-note warn">${icon('alert', 'icon-sm')}<span>This dashboard is not on HTTPS. The installer only downloads agents from HTTPS hub URLs for remote machines. Enable HTTPS on your domain before adding machines.</span></div>`;
+  }
+  return '';
+}
+
+// The install command never embeds the key: the installer prompts for it on
+// the terminal, keeping it out of shell history and process arguments.
+function installCommand(tab) {
+  const origin = window.location.origin;
+  if (tab === 'server') return `curl -fsSL ${origin}/install.sh | sudo sh -s -- ${origin}`;
+  return `curl -fsSL ${origin}/install.sh | sh -s -- ${origin}`;
+}
+
+function osTabsHTML(tab) {
+  const isServer = tab === 'server';
+  return `<div class="os-tabs" role="tablist" aria-label="Operating system">
+    <button type="button" class="os-tab${isServer ? ' active' : ''}" data-action="install-tab" data-tab="server" role="tab" aria-selected="${isServer}">${icon('terminal', 'icon-xs')} Linux server</button>
+    <button type="button" class="os-tab${!isServer ? ' active' : ''}" data-action="install-tab" data-tab="termux" role="tab" aria-selected="${!isServer}">${icon('smartphone', 'icon-xs')} Android · Termux</button>
+  </div>`;
+}
+
 function openAddDeviceModal() {
-  state.addModal = { tab: 'server', key: '', name: 'my-server', nameTouched: false };
+  state.addModal = { mode: 'form', tab: 'server', name: '', key: '', deviceId: '', error: '', busy: false };
   renderAddDeviceModal();
 }
 
@@ -1371,44 +1609,67 @@ function renderAddDeviceModal() {
   const m = state.addModal;
   if (!m) return;
   const isServer = m.tab === 'server';
+
+  if (m.mode === 'form') {
+    openModal(`
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="add-title">
+      <div class="modal-head">
+        <div>
+          <h2 class="modal-title" id="add-title">Add machine</h2>
+          <p class="modal-desc">Each machine gets its own random enrollment key. Name it here, then run the generated command on the machine.</p>
+        </div>
+        <button type="button" class="modal-close" data-action="close-modal" aria-label="Close">${icon('x', 'icon-sm')}</button>
+      </div>
+      <form id="add-device-form" novalidate>
+        <div class="modal-field">
+          <label for="add-name">Machine name</label>
+          <div class="input-wrap"><input id="add-name" data-autofocus type="text" maxlength="48" value="${esc(m.name)}" placeholder="${isServer ? 'my-server' : 'my-phone'}" autocomplete="off" spellcheck="false"></div>
+        </div>
+        <p class="field-hint">Name shown on the dashboard. Letters, numbers, spaces, dots, dashes and underscores are allowed.</p>
+        ${osTabsHTML(m.tab)}
+        <p class="field-error${m.error ? ' show' : ''}" id="add-error">${esc(m.error || '')}</p>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-secondary btn-sm" data-action="close-modal">Cancel</button>
+          <button type="submit" class="btn btn-primary btn-sm" id="add-submit">${icon('plus', 'icon-xs')} Create install command</button>
+        </div>
+      </form>
+    </div>`);
+    return;
+  }
+
   const binary = isServer ? 'vitals-agent-linux-amd64' : 'vitals-agent-linux-arm64';
   openModal(`
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="add-title">
     <div class="modal-head">
       <div>
-        <h2 class="modal-title" id="add-title">Add machine</h2>
-        <p class="modal-desc">Run this on the machine you want to monitor. The agent enrolls itself and appears here after the first report.</p>
+        <h2 class="modal-title" id="add-title">Install ${esc(m.name)}</h2>
+        <p class="modal-desc">Run this on the machine, then paste its enrollment key when the installer asks.</p>
       </div>
       <button type="button" class="modal-close" data-action="close-modal" aria-label="Close">${icon('x', 'icon-sm')}</button>
     </div>
-    <div class="modal-fields">
-      <div class="modal-field">
-        <label for="install-name">Machine name</label>
-        <div class="input-wrap"><input id="install-name" data-autofocus type="text" maxlength="48" value="${esc(m.name)}" placeholder="${isServer ? 'my-server' : 'my-phone'}" autocomplete="off" spellcheck="false"></div>
+    <div class="key-panel">
+      <div class="key-head"><span class="key-label">Enrollment key for ${esc(m.name)}</span><span class="key-once">Shown once</span></div>
+      <div class="key-row">
+        <code class="key-value" id="install-key-value">${esc(m.key)}</code>
+        <button type="button" class="btn btn-secondary btn-sm" id="copy-key" data-action="copy-key">${icon('copy', 'icon-xs')}<span>Copy key</span></button>
       </div>
-      <div class="modal-field">
-        <label for="install-key">Enrollment key <span class="opt">optional</span></label>
-        <div class="input-wrap"><input id="install-key" class="mono" type="text" value="${esc(m.key)}" placeholder="Paste AGENT_KEY to fill the command" autocomplete="off" spellcheck="false"></div>
-      </div>
+      <p class="field-hint">Unique to this machine. Only its hash is stored on the hub, and it works once for enrollment before expiring. If you close this dialog without using it, generate a new install command from the machine page.</p>
     </div>
-    <p class="field-hint">The key fills in the command below inside your browser only. It is never sent to or stored on the hub. Leave it blank to paste it in yourself.</p>
-    <div class="os-tabs" role="tablist" aria-label="Operating system">
-      <button type="button" class="os-tab${isServer ? ' active' : ''}" data-action="install-tab" data-tab="server" role="tab" aria-selected="${isServer}">${icon('terminal', 'icon-xs')} Linux server</button>
-      <button type="button" class="os-tab${!isServer ? ' active' : ''}" data-action="install-tab" data-tab="termux" role="tab" aria-selected="${!isServer}">${icon('smartphone', 'icon-xs')} Android · Termux</button>
-    </div>
+    ${osTabsHTML(m.tab)}
     <div class="code-wrap">
       <div class="code-head">
         <span>${isServer ? 'Linux server · systemd service' : 'Android · Termux user install'}</span>
-        <button type="button" class="copy-btn" id="copy-install" data-action="copy-install">${icon('copy', 'icon-xs')}<span>Copy</span></button>
+        <button type="button" class="copy-btn" id="copy-install" data-action="copy-install">${icon('copy', 'icon-xs')}<span>Copy command</span></button>
       </div>
       <pre class="code-block" id="install-command"></pre>
     </div>
     <div class="install-steps">
       <span><span class="num">1</span>Run it on the machine</span>
-      <span><span class="num">2</span>Agent enrolls itself</span>
+      <span><span class="num">2</span>Paste the key when prompted</span>
       <span><span class="num">3</span>Appears here after the first report</span>
     </div>
     <div class="modal-note">${icon('info', 'icon-sm')}<span id="install-hint"></span></div>
+    ${insecureOriginNote()}
     <div class="modal-foot">
       <span class="spacer"><a class="btn btn-ghost btn-sm" href="/agent/${binary}" download>${icon('download', 'icon-xs')} Download binary instead</a></span>
       <button type="button" class="btn btn-secondary btn-sm" data-action="close-modal">Done</button>
@@ -1419,29 +1680,93 @@ function renderAddDeviceModal() {
 
 function updateInstallModal() {
   const m = state.addModal;
-  if (!m) return;
+  if (!m || m.mode !== 'command') return;
   const el = document.getElementById('install-command');
   if (!el) return;
-  const origin = window.location.origin;
-  const trimmedKey = m.key.trim();
-  const keyArg = trimmedKey === '' ? `'<your-enrollment-key>'` : shellQuote(trimmedKey);
-  const defaultName = m.tab === 'server' ? 'my-server' : 'my-phone';
-  const name = m.name.trim() === '' ? defaultName : m.name.trim();
-  const base = `curl -fsSL ${origin}/install.sh | `;
-  const cmd = m.tab === 'server'
-    ? `${base}sudo env VITALS_KEY=${keyArg} VITALS_NAME=${shellQuote(name)} sh -s -- ${origin}`
-    : `${base}env VITALS_KEY=${keyArg} VITALS_NAME=${shellQuote(name)} sh -s -- ${origin}`;
-  el.textContent = cmd;
+  el.textContent = installCommand(m.tab);
   const hint = document.getElementById('install-hint');
   if (hint) {
     hint.textContent = m.tab === 'server'
-      ? 'On a Linux server with systemd, the installer enables and starts the agent right away. Run it from an account with sudo. The agent then appears on your dashboard within a few seconds.'
-      : 'In Termux, the installer puts the binary in ~/.local/bin and prints the exact command to start it. For 24/7 reporting, keep Termux alive with termux-services and disable battery optimisation for Termux.';
+      ? 'On a Linux server with systemd, the installer creates a dedicated vitals user, enables the service and starts the agent. Run it from an account with sudo, and paste the enrollment key when prompted.'
+      : 'In Termux, the installer puts the binary in ~/.local/bin and prints the command to start it. Paste the enrollment key when prompted. For 24/7 reporting, use termux-services and disable battery optimisation for Termux.';
   }
   const copyBtn = document.getElementById('copy-install');
   if (copyBtn) {
     copyBtn.classList.remove('copied');
-    copyBtn.innerHTML = `${icon('copy', 'icon-xs')}<span>Copy</span>`;
+    copyBtn.innerHTML = `${icon('copy', 'icon-xs')}<span>Copy command</span>`;
+  }
+  const keyBtn = document.getElementById('copy-key');
+  if (keyBtn) {
+    keyBtn.classList.remove('copied');
+    keyBtn.innerHTML = `${icon('copy', 'icon-xs')}<span>Copy key</span>`;
+  }
+}
+
+async function submitAddDevice(form) {
+  const m = state.addModal;
+  if (!m || m.busy) return;
+  const input = form.querySelector('#add-name');
+  const errEl = document.getElementById('add-error');
+  const btn = document.getElementById('add-submit');
+  const showErr = (msg) => {
+    m.error = msg;
+    if (errEl) {
+      errEl.textContent = msg;
+      errEl.classList.add('show');
+    }
+  };
+  const name = input.value.trim();
+  if (!name) {
+    showErr('Enter a machine name.');
+    input.focus();
+    return;
+  }
+  m.name = name;
+  m.error = '';
+  if (errEl) errEl.classList.remove('show');
+  m.busy = true;
+  btn.disabled = true;
+  btn.innerHTML = '<span>Creating…</span>';
+  try {
+    const resp = await api('/api/devices', { method: 'POST', body: { name } });
+    m.busy = false;
+    m.mode = 'command';
+    m.key = resp.install_key;
+    m.deviceId = resp.device ? resp.device.id : '';
+    m.name = resp.device ? resp.device.name : name;
+    renderAddDeviceModal();
+    refreshSidebarQuiet();
+    if (state.route.name === 'overview') refreshOverviewTick();
+  } catch (err) {
+    m.busy = false;
+    if (err.status === 401) return;
+    btn.disabled = false;
+    btn.innerHTML = `${icon('plus', 'icon-xs')} Create install command`;
+    showErr(err.message || 'Could not create machine.');
+    input.focus();
+  }
+}
+
+// Generates a new single-use enrollment key for an existing machine. This
+// revokes its current device token and returns it to the pending state.
+async function generateInstallCommand(deviceId) {
+  const id = deviceId || (state.deviceData && state.deviceData.device.id);
+  if (!id) return;
+  const tab = (state.addModal && state.addModal.tab) || 'server';
+  try {
+    const resp = await api(`/api/devices/${encodeURIComponent(id)}/install-key`, { method: 'POST', body: {} });
+    state.addModal = { mode: 'command', tab, name: resp.device.name, key: resp.install_key, deviceId: resp.device.id, error: '', busy: false };
+    if (state.deviceData && state.deviceData.device.id === resp.device.id) {
+      state.deviceData.device = resp.device;
+      if (resp.settings) state.deviceData.settings = resp.settings;
+      if (state.route.name === 'device') renderDevicePage();
+    }
+    renderAddDeviceModal();
+    refreshSidebarQuiet();
+    if (state.route.name === 'overview') refreshOverviewTick();
+  } catch (err) {
+    if (err.status === 401) return;
+    showToast(err.message || 'Could not create an install command.', true);
   }
 }
 
@@ -1481,8 +1806,11 @@ function openEditDeviceModal() {
         <div class="input-wrap"><input id="edit-interval" type="number" inputmode="numeric" min="5" max="3600" step="1" value="${isCustom ? d.interval_override : fleetInterval}" aria-label="Custom interval in seconds"><span class="input-suffix">seconds</span></div>
         <div class="preset-row">${presets.map((v) => `<button type="button" class="preset" data-action="preset-edit-interval" data-value="${v}">${intervalShort(v)}</button>`).join('')}</div>
       </div>
+      <p class="edit-section-label">Install command</p>
+      <p class="field-hint">Generate a new single-use key and command for this machine. This revokes its current agent token and returns it to “Waiting” until the agent is reinstalled with the new command.</p>
+      <button type="button" class="btn btn-secondary btn-sm edit-install-btn" data-action="install-command-existing" data-device-id="${esc(d.id)}">${icon('terminal', 'icon-xs')} Generate new install command</button>
       <p class="field-error" id="edit-error"></p>
-      <p class="field-hint">Changes take effect at the machine's next check-in. No restart is needed on the machine.</p>
+      <p class="field-hint">Interval changes take effect at the machine's next check-in. No restart is needed on the machine.</p>
       <div class="modal-foot">
         <button type="button" class="btn btn-secondary btn-sm" data-action="close-modal">Cancel</button>
         <button type="submit" class="btn btn-primary btn-sm" id="edit-save">${icon('check', 'icon-sm')} Save changes</button>
@@ -1678,13 +2006,17 @@ async function handleRoute(options = {}) {
     if (state.deviceId !== route.id) {
       state.deviceId = route.id;
       state.seriesRange = '1h';
+      state.customWindow = null;
+      state.lastPresetRange = '1h';
+      state.ranges = DEFAULT_RANGES;
+      state.viewSpan = 3600;
       state.metrics = { cpu: true, mem: true, disk: true };
       state.procTab = 'cpu';
       state.deviceData = null;
     }
     view.innerHTML = loadingHTML('Loading machine');
     try {
-      await loadDevice(route.id, state.seriesRange, seq);
+      await loadDevice(route.id, seq);
     } catch (err) {
       if (seq !== state.routeSeq || err.status === 401) return;
       if (err.status === 404) {
@@ -1791,7 +2123,11 @@ document.addEventListener('click', async (ev) => {
       if (!m) break;
       const tab = el.dataset.tab === 'termux' ? 'termux' : 'server';
       if (tab === m.tab) break;
-      if (!m.nameTouched) m.name = tab === 'server' ? 'my-server' : 'my-phone';
+      if (m.mode === 'form') {
+        const input = document.getElementById('add-name');
+        if (input) m.name = input.value;
+        m.error = '';
+      }
       m.tab = tab;
       renderAddDeviceModal();
       break;
@@ -1809,6 +2145,25 @@ document.addEventListener('click', async (ev) => {
       }
       break;
     }
+    case 'copy-key': {
+      const m = state.addModal;
+      if (!m || !m.key) break;
+      const ok = await copyText(m.key);
+      if (ok) {
+        el.classList.add('copied');
+        el.innerHTML = `${icon('check', 'icon-xs')}<span>Copied</span>`;
+        showToast('Enrollment key copied. It will not be shown again.');
+      } else {
+        showToast('Could not copy automatically — select the key and copy it.', true);
+      }
+      break;
+    }
+    case 'install-command-existing':
+      await generateInstallCommand(el.dataset.deviceId);
+      break;
+    case 'reset-zoom':
+      await resetZoom();
+      break;
     case 'preset-interval': {
       const input = document.getElementById('interval-input');
       if (!input) break;
@@ -1880,19 +2235,20 @@ document.addEventListener('submit', (ev) => {
   } else if (form.id === 'edit-device-form') {
     ev.preventDefault();
     submitEditDevice(form);
+  } else if (form.id === 'add-device-form') {
+    ev.preventDefault();
+    submitAddDevice(form);
   }
 });
 
 document.addEventListener('input', (ev) => {
   const t = ev.target;
   if (!t || !t.id) return;
-  if (t.id === 'install-name' && state.addModal) {
+  if (t.id === 'add-name' && state.addModal) {
     state.addModal.name = t.value;
-    state.addModal.nameTouched = t.value.trim() !== '';
-    updateInstallModal();
-  } else if (t.id === 'install-key' && state.addModal) {
-    state.addModal.key = t.value;
-    updateInstallModal();
+    state.addModal.error = '';
+    const errEl = document.getElementById('add-error');
+    if (errEl) errEl.classList.remove('show');
   } else if (t.id === 'interval-input') {
     updateSettingsFormState();
   } else if (t.id === 'edit-interval') {

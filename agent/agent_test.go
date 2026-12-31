@@ -125,6 +125,40 @@ func TestConfigValidation(t *testing.T) {
 	}
 }
 
+func TestSecretFilesRejectLoosePermissions(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "agent.conf")
+	if err := os.WriteFile(cfgPath, []byte("VITALS_URL=https://example.com\nVITALS_KEY=vtl_abc\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cfgPath, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readConfigFile(cfgPath); err != nil {
+		t.Fatalf("0640 root-style config should be accepted: %v", err)
+	}
+	for _, perm := range []os.FileMode{0o644, 0o660, 0o604} {
+		if err := os.Chmod(cfgPath, perm); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readConfigFile(cfgPath); err == nil {
+			t.Errorf("config mode %04o should be rejected", perm)
+		}
+	}
+
+	statePath := filepath.Join(dir, "agent.json")
+	st := State{HubURL: "https://example.com", DeviceID: "abc", Token: "secret", Name: "vm"}
+	if err := saveState(statePath, st); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(statePath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadState(statePath); err == nil {
+		t.Error("state file mode 0644 should be rejected")
+	}
+}
+
 func TestStateRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state", "agent.json")
 	st := State{HubURL: "https://mon.example.com", DeviceID: "abc123", Token: "secret-token", Name: "vm1"}

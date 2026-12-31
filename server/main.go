@@ -14,6 +14,9 @@ import (
 var version = "0.1.0"
 
 func main() {
+	// Keep every file the hub creates (SQLite database, WAL, shared memory,
+	// any future files) private to the hub user.
+	syscall.Umask(0o077)
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	cfg, err := loadConfig()

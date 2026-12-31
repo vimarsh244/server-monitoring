@@ -50,11 +50,12 @@ type overviewResponse struct {
 }
 
 type deviceResponse struct {
-	ServerTime int64      `json:"server_time"`
-	Version    string     `json:"version"`
-	Settings   Settings   `json:"settings"`
-	Device     DeviceView `json:"device"`
-	Series     Series     `json:"series"`
+	ServerTime int64         `json:"server_time"`
+	Version    string        `json:"version"`
+	Settings   Settings      `json:"settings"`
+	Device     DeviceView    `json:"device"`
+	Series     Series        `json:"series"`
+	Ranges     []RangeOption `json:"ranges"`
 }
 
 type agentConfigResponse struct {
@@ -73,11 +74,17 @@ func (s *Server) viewForDevice(r *http.Request, dev Device, settings Settings, n
 	if err != nil {
 		return DeviceView{}, err
 	}
+	status := deviceStatus(dev, settings, now)
+	if status == "pending" {
+		// A re-keyed machine keeps its history, but no metrics are presented
+		// until its new agent checks in and produces a fresh report.
+		latest = nil
+	}
 	eff := effectiveInterval(dev, settings)
 	view := DeviceView{
 		ID:                  dev.ID,
 		Name:                dev.Name,
-		Status:              deviceStatus(dev, settings, now),
+		Status:              status,
 		CreatedAt:           dev.CreatedAt,
 		LastSeen:            dev.LastSeen,
 		LastIP:              dev.LastIP,
@@ -144,16 +151,109 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) handleDeviceGet(w http.ResponseWriter, r *http.Request) {
-	rangeKey := r.URL.Query().Get("range")
-	if rangeKey == "" {
-		rangeKey = "1h"
+const enrollmentKeyPrefix = "vtl_"
+
+// newEnrollmentKey returns a random 256-bit key for one machine. It is shown
+// once in the Add machine dialog; only its SHA-256 hash is stored by the hub.
+func newEnrollmentKey() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
 	}
-	span, ok := seriesRanges[rangeKey]
-	if !ok {
-		writeError(w, http.StatusBadRequest, "range must be one of 15m, 1h, 6h, 24h, 7d, 30d")
+	return enrollmentKeyPrefix + base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// handleDeviceCreate adds a pending machine with its own enrollment key.
+// Creating machines requires an authenticated admin session.
+func (s *Server) handleDeviceCreate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := readJSON(w, r, &req, 4<<10); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid request body.")
 		return
 	}
+	name, err := validateDeviceName(req.Name)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	key, err := newEnrollmentKey()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not create an enrollment key.")
+		return
+	}
+	ctx := r.Context()
+	now := s.now().Unix()
+	dev, err := s.store.CreateDevice(ctx, name, hashToken(key), now)
+	if errors.Is(err, ErrNameTaken) {
+		writeError(w, http.StatusConflict, "A machine with that name already exists.")
+		return
+	}
+	if err != nil {
+		s.logger.Error("device: create", "err", err)
+		writeError(w, http.StatusInternalServerError, "Could not create machine.")
+		return
+	}
+	settings, err := s.store.GetSettings(ctx)
+	if err != nil {
+		s.logger.Error("device: settings", "err", err)
+		writeError(w, http.StatusInternalServerError, "Could not load settings.")
+		return
+	}
+	view, err := s.viewForDevice(r, *dev, settings, now)
+	if err != nil {
+		s.logger.Error("device: latest report", "err", err)
+		writeError(w, http.StatusInternalServerError, "Could not load machine.")
+		return
+	}
+	s.logger.Info("machine created", "name", dev.Name, "id", dev.ID)
+	writeJSON(w, http.StatusCreated, map[string]any{"device": view, "install_key": key, "settings": settings})
+}
+
+// handleDeviceInstallKey rotates one machine's enrollment key and revokes its
+// current device token. The new key is returned once and can only be used to
+// enroll that same machine.
+func (s *Server) handleDeviceInstallKey(w http.ResponseWriter, r *http.Request) {
+	var req struct{}
+	if err := readJSON(w, r, &req, 1<<10); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid request body.")
+		return
+	}
+	key, err := newEnrollmentKey()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not create an enrollment key.")
+		return
+	}
+	ctx := r.Context()
+	dev, err := s.store.RotateEnrollKey(ctx, r.PathValue("id"), hashToken(key))
+	if errors.Is(err, ErrNotFound) {
+		writeError(w, http.StatusNotFound, "Machine not found.")
+		return
+	}
+	if err != nil {
+		s.logger.Error("device: rotate install key", "err", err)
+		writeError(w, http.StatusInternalServerError, "Could not create an install key.")
+		return
+	}
+	settings, err := s.store.GetSettings(ctx)
+	if err != nil {
+		s.logger.Error("device: settings", "err", err)
+		writeError(w, http.StatusInternalServerError, "Could not load settings.")
+		return
+	}
+	now := s.now().Unix()
+	view, err := s.viewForDevice(r, *dev, settings, now)
+	if err != nil {
+		s.logger.Error("device: latest report", "err", err)
+		writeError(w, http.StatusInternalServerError, "Could not load machine.")
+		return
+	}
+	s.logger.Info("install key rotated", "name", dev.Name, "id", dev.ID)
+	writeJSON(w, http.StatusOK, map[string]any{"device": view, "install_key": key, "settings": settings})
+}
+
+func (s *Server) handleDeviceGet(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	dev, err := s.store.GetDevice(ctx, r.PathValue("id"))
 	if errors.Is(err, ErrNotFound) {
@@ -172,13 +272,51 @@ func (s *Server) handleDeviceGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := s.now().Unix()
+	q := r.URL.Query()
+	var rangeLabel string
+	var since, until int64
+
+	// A zoomed window uses ?from=<unix>&to=<unix>. Otherwise ?range=<key>
+	// selects a preset; presets longer than the retention window are clamped.
+	if q.Has("from") || q.Has("to") {
+		fromRaw, toRaw := q.Get("from"), q.Get("to")
+		if fromRaw == "" || toRaw == "" {
+			writeError(w, http.StatusBadRequest, "from and to must be provided together.")
+			return
+		}
+		from, errFrom := strconv.ParseInt(fromRaw, 10, 64)
+		to, errTo := strconv.ParseInt(toRaw, 10, 64)
+		if errFrom != nil || errTo != nil {
+			writeError(w, http.StatusBadRequest, "from and to must be Unix timestamps in seconds.")
+			return
+		}
+		var ok bool
+		since, until, ok = resolveCustomRange(from, to, settings.RetentionDays, now)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "Selected window is outside the retention period.")
+			return
+		}
+		rangeLabel = "custom"
+	} else {
+		rangeKey := q.Get("range")
+		if rangeKey == "" {
+			rangeKey = "1h"
+		}
+		label, start, end, ok := resolveRange(rangeKey, settings.RetentionDays, now)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "range must be 15m, 1h, 6h, 24h or 1d through 365d.")
+			return
+		}
+		rangeLabel, since, until = label, start, end
+	}
+
 	view, err := s.viewForDevice(r, *dev, settings, now)
 	if err != nil {
 		s.logger.Error("device: latest report", "err", err)
 		writeError(w, http.StatusInternalServerError, "Could not load reports.")
 		return
 	}
-	series, err := s.store.GetSeries(ctx, dev.ID, rangeKey, now-span, now)
+	series, err := s.store.GetSeries(ctx, dev.ID, rangeLabel, since, until)
 	if err != nil {
 		s.logger.Error("device: series", "err", err)
 		writeError(w, http.StatusInternalServerError, "Could not load history.")
@@ -190,6 +328,7 @@ func (s *Server) handleDeviceGet(w http.ResponseWriter, r *http.Request) {
 		Settings:   settings,
 		Device:     view,
 		Series:     series,
+		Ranges:     availableRanges(settings.RetentionDays),
 	})
 }
 
@@ -205,9 +344,13 @@ func validateDeviceName(raw string) (string, error) {
 		return "", errors.New("Machine name contains invalid characters.")
 	}
 	for _, r := range name {
-		if unicode.IsControl(r) {
-			return "", errors.New("Machine name cannot contain control characters.")
+		// Restrict names to printable letters, numbers and a few separators.
+		// This rejects control characters, bidi overrides, zero-width joiners
+		// and other format characters that could spoof the dashboard.
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == ' ' || r == '-' || r == '_' || r == '.' {
+			continue
 		}
+		return "", errors.New("Machine name can only contain letters, numbers, spaces, dots, dashes and underscores.")
 	}
 	return name, nil
 }
@@ -355,6 +498,10 @@ func (s *Server) handleSettingsPatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if !sameOriginRequest(r) {
+		writeError(w, http.StatusForbidden, "Cross-origin request rejected.")
+		return
+	}
 	var req struct {
 		Password string `json:"password"`
 	}
@@ -363,24 +510,39 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := s.now()
-	key := remoteHost(r)
+	ip := s.requestIP(r)
+	key := limiterKey(ip)
 	if ok, wait := s.auth.limiter.allow(key, now); !ok {
 		secs := int(math.Ceil(wait.Seconds()))
 		if secs < 1 {
 			secs = 1
 		}
+		s.logger.Warn("login rate limited", "ip", ip, "retry_after_seconds", secs)
 		w.Header().Set("Retry-After", strconv.Itoa(secs))
 		writeError(w, http.StatusTooManyRequests, "Too many attempts. Try again in "+humanWait(wait)+".")
 		return
 	}
 	if !s.auth.CheckPassword(req.Password) {
 		s.auth.limiter.fail(key, now)
+		s.logger.Warn("failed login", "ip", ip)
 		writeError(w, http.StatusUnauthorized, "Incorrect password.")
 		return
 	}
 	s.auth.limiter.reset(key)
-	token := s.auth.NewSession(now)
-	s.auth.setSessionCookie(w, r, token, now.Add(sessionTTL), int(sessionTTL.Seconds()))
+
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not create a session.")
+		return
+	}
+	token := base64.RawURLEncoding.EncodeToString(raw)
+	expires := now.Add(sessionTTL)
+	if err := s.store.CreateSession(r.Context(), hashToken(token), s.auth.PasswordFingerprint(), now.Unix(), expires.Unix()); err != nil {
+		s.logger.Error("login: create session", "err", err)
+		writeError(w, http.StatusInternalServerError, "Could not create a session.")
+		return
+	}
+	s.auth.setSessionCookie(w, r, token, expires, int(sessionTTL.Seconds()))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -393,6 +555,22 @@ func humanWait(d time.Duration) string {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if !sameOriginRequest(r) {
+		writeError(w, http.StatusForbidden, "Cross-origin request rejected.")
+		return
+	}
+	var req struct{}
+	if err := readJSON(w, r, &req, 1<<10); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid request body.")
+		return
+	}
+	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
+		if err := s.store.DeleteSession(r.Context(), hashToken(c.Value)); err != nil {
+			s.logger.Error("logout: delete session", "err", err)
+			writeError(w, http.StatusInternalServerError, "Could not sign out.")
+			return
+		}
+	}
 	s.auth.ClearSessionCookie(w, r)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -419,12 +597,24 @@ func truncateRunes(s string, max int) string {
 
 func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	key := bearerToken(r)
-	if key == "" || !constantTimeEqual(key, s.cfg.AgentKey) {
+	if key == "" {
+		writeError(w, http.StatusUnauthorized, "Missing enrollment key.")
+		return
+	}
+	ctx := r.Context()
+	// The key identifies exactly one machine. A key issued for machine A can
+	// never enroll machine B or create a new machine.
+	dev, err := s.store.GetDeviceByEnrollKeyHash(ctx, hashToken(key))
+	if errors.Is(err, ErrNotFound) {
 		writeError(w, http.StatusUnauthorized, "Invalid enrollment key.")
 		return
 	}
+	if err != nil {
+		s.logger.Error("enroll: lookup", "err", err)
+		writeError(w, http.StatusInternalServerError, "Could not authenticate enrollment key.")
+		return
+	}
 	var req struct {
-		Name         string `json:"name"`
 		Hostname     string `json:"hostname"`
 		OS           string `json:"os"`
 		Kernel       string `json:"kernel"`
@@ -435,46 +625,40 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Invalid request body.")
 		return
 	}
-	rawName := req.Name
-	if strings.TrimSpace(rawName) == "" {
-		rawName = req.Hostname
-	}
-	name, err := validateDeviceName(rawName)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
 	tokenBytes := make([]byte, 32)
 	if _, err := rand.Read(tokenBytes); err != nil {
 		writeError(w, http.StatusInternalServerError, "Could not create a device token.")
 		return
 	}
 	token := base64.RawURLEncoding.EncodeToString(tokenBytes)
-	now := s.now().Unix()
-	dev, err := s.store.EnrollDevice(r.Context(), EnrollMeta{
-		Name:         name,
+	bound, err := s.store.BindDevice(ctx, dev.ID, EnrollMeta{
 		TokenHash:    hashToken(token),
 		Hostname:     truncateRunes(strings.TrimSpace(req.Hostname), 128),
 		OS:           truncateRunes(strings.TrimSpace(req.OS), 128),
 		Kernel:       truncateRunes(strings.TrimSpace(req.Kernel), 128),
 		Arch:         truncateRunes(strings.TrimSpace(req.Arch), 32),
 		AgentVersion: truncateRunes(strings.TrimSpace(req.AgentVersion), 32),
-		LastIP:       requestIP(r),
-		Now:          now,
+		LastIP:       s.requestIP(r),
 	})
+	if errors.Is(err, ErrNotFound) {
+		writeError(w, http.StatusUnauthorized, "Invalid enrollment key.")
+		return
+	}
 	if err != nil {
-		s.logger.Error("enroll: store", "err", err)
+		s.logger.Error("enroll: bind", "err", err)
 		writeError(w, http.StatusInternalServerError, "Could not enroll machine.")
 		return
 	}
-	settings, err := s.store.GetSettings(r.Context())
+	settings, err := s.store.GetSettings(ctx)
 	if err != nil {
 		s.logger.Error("enroll: settings", "err", err)
 		writeError(w, http.StatusInternalServerError, "Could not load settings.")
 		return
 	}
-	eff := effectiveInterval(dev, settings)
-	s.logger.Info("agent enrolled", "name", dev.Name, "id", dev.ID, "ip", requestIP(r))
+	now := s.now().Unix()
+	dev = bound
+	eff := effectiveInterval(*dev, settings)
+	s.logger.Info("agent enrolled", "name", dev.Name, "id", dev.ID, "ip", s.requestIP(r))
 	writeJSON(w, http.StatusOK, agentConfigResponse{
 		OK:                  true,
 		DeviceID:            dev.ID,
@@ -574,19 +758,24 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Report values are out of range.")
 		return
 	}
-	now := s.now().Unix()
-	if err := s.store.SaveReport(ctx, dev.ID, requestIP(r), truncateRunes(strings.TrimSpace(in.AgentVersion), 32), in, now); err != nil {
-		s.logger.Error("report: save", "device", dev.ID, "err", err)
-		writeError(w, http.StatusInternalServerError, "Could not save report.")
-		return
-	}
 	settings, err := s.store.GetSettings(ctx)
 	if err != nil {
 		s.logger.Error("report: settings", "err", err)
 		writeError(w, http.StatusInternalServerError, "Could not load settings.")
 		return
 	}
+	now := s.now().Unix()
 	eff := effectiveInterval(*dev, settings)
+	if allowed, retry := s.reportLimiter.allow(dev.ID, now, eff); !allowed {
+		w.Header().Set("Retry-After", strconv.FormatInt(retry, 10))
+		writeError(w, http.StatusTooManyRequests, "Too many reports; slow down.")
+		return
+	}
+	if err := s.store.SaveReport(ctx, dev.ID, s.requestIP(r), truncateRunes(strings.TrimSpace(in.AgentVersion), 32), in, now); err != nil {
+		s.logger.Error("report: save", "device", dev.ID, "err", err)
+		writeError(w, http.StatusInternalServerError, "Could not save report.")
+		return
+	}
 	writeJSON(w, http.StatusOK, agentConfigResponse{
 		OK:                  true,
 		IntervalSeconds:     eff,

@@ -8,7 +8,7 @@ import (
 )
 
 // State is persisted after enrollment. It holds the per-device token the hub
-// issues, so the shared enrollment key is only needed for the first contact.
+// issues; the single-use enrollment key is only needed for the first contact.
 type State struct {
 	HubURL   string `json:"hub_url"`
 	DeviceID string `json:"device_id"`
@@ -17,10 +17,19 @@ type State struct {
 }
 
 func loadState(path string) (*State, error) {
-	data, err := os.ReadFile(path)
+	info, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	// The state file holds the device bearer token. It must never be readable
+	// by other users.
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return nil, fmt.Errorf("state file %s has overly open permissions (%04o); run: chmod 600 %s", path, perm, path)
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}

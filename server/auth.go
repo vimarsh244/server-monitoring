@@ -1,15 +1,12 @@
 package main
 
 import (
-	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
 	"encoding/hex"
-	"fmt"
 	"net"
 	"net/http"
-	"strconv"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -17,25 +14,31 @@ import (
 
 const (
 	sessionCookieName = "vitals_session"
-	sessionTTL        = 14 * 24 * time.Hour
+	sessionTTL        = 7 * 24 * time.Hour
 	loginMaxFailures  = 8
 	loginWindow       = 15 * time.Minute
+	maxLimiterEntries = 4096
 )
 
-// Auth handles the admin password, stateless signed session cookies and
-// per-client login throttling.
+// Auth handles the admin password, cookie policy, proxy-header trust and
+// per-client login throttling. Sessions themselves are opaque random tokens
+// stored hashed in SQLite (see Store.CreateSession / SessionValid), so logout
+// revokes a session on the server instead of only clearing the cookie.
 type Auth struct {
 	adminHash    [32]byte
-	signKey      []byte
+	passwordFP   string
 	cookieSecure string // "auto", "true" or "false"
+	trustProxy   string // "auto", "true" or "false"
 	limiter      *loginLimiter
 }
 
-func newAuth(adminPassword string, signKey []byte, cookieSecure string) *Auth {
+func newAuth(adminPassword, cookieSecure, trustProxy string) *Auth {
+	h := sha256.Sum256([]byte(adminPassword))
 	return &Auth{
-		adminHash:    sha256.Sum256([]byte(adminPassword)),
-		signKey:      signKey,
+		adminHash:    h,
+		passwordFP:   hex.EncodeToString(h[:]),
 		cookieSecure: cookieSecure,
+		trustProxy:   trustProxy,
 		limiter:      &loginLimiter{entries: make(map[string]*limitEntry)},
 	}
 }
@@ -45,37 +48,45 @@ func (a *Auth) CheckPassword(password string) bool {
 	return subtle.ConstantTimeCompare(h[:], a.adminHash[:]) == 1
 }
 
-// NewSession returns a signed token: v1.<unix expiry>.<signature>. The
-// signature covers the payload and a fingerprint of the admin password, so
-// changing ADMIN_PASSWORD invalidates every existing session.
-func (a *Auth) NewSession(now time.Time) string {
-	payload := fmt.Sprintf("v1.%d", now.Add(sessionTTL).Unix())
-	return payload + "." + a.sign(payload)
+// PasswordFingerprint lets stored sessions be invalidated when ADMIN_PASSWORD
+// changes, without storing the password itself.
+func (a *Auth) PasswordFingerprint() string { return a.passwordFP }
+
+// TrustsProxy decides whether X-Forwarded-* headers may be believed.
+//   - "true": always trust them (explicitly configured reverse proxy).
+//   - "false": never trust them.
+//   - "auto": trust only when the TCP peer is loopback or a private address,
+//     which covers Traefik/Coolify on a Docker network while preventing
+//     direct internet clients from spoofing forwarded headers.
+func (a *Auth) TrustsProxy(r *http.Request) bool {
+	switch a.trustProxy {
+	case "true", "1", "yes":
+		return true
+	case "false", "0", "no":
+		return false
+	}
+	ip := net.ParseIP(remoteHost(r))
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate()
 }
 
-func (a *Auth) ValidSession(token string, now time.Time) bool {
-	i := strings.LastIndexByte(token, '.')
-	if i <= 0 {
-		return false
+func forwardedProto(r *http.Request) string {
+	proto := r.Header.Get("X-Forwarded-Proto")
+	if i := strings.IndexByte(proto, ','); i >= 0 {
+		proto = proto[:i]
 	}
-	payload, sig := token[:i], token[i+1:]
-	if !strings.HasPrefix(payload, "v1.") {
-		return false
-	}
-	exp, err := strconv.ParseInt(strings.TrimPrefix(payload, "v1."), 10, 64)
-	if err != nil || exp <= now.Unix() {
-		return false
-	}
-	want := a.sign(payload)
-	return subtle.ConstantTimeCompare([]byte(sig), []byte(want)) == 1
+	return strings.ToLower(strings.TrimSpace(proto))
 }
 
-func (a *Auth) sign(payload string) string {
-	mac := hmac.New(sha256.New, a.signKey)
-	mac.Write([]byte(payload))
-	mac.Write([]byte{0})
-	mac.Write(a.adminHash[:])
-	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+// RequestIsHTTPS reports whether the request reached the client over HTTPS,
+// either directly or through a trusted TLS-terminating proxy.
+func (a *Auth) RequestIsHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return a.TrustsProxy(r) && forwardedProto(r) == "https"
 }
 
 func (a *Auth) cookieIsSecure(r *http.Request) bool {
@@ -85,14 +96,7 @@ func (a *Auth) cookieIsSecure(r *http.Request) bool {
 	case "false", "0", "no":
 		return false
 	}
-	if r.TLS != nil {
-		return true
-	}
-	proto := r.Header.Get("X-Forwarded-Proto")
-	if i := strings.IndexByte(proto, ','); i >= 0 {
-		proto = proto[:i]
-	}
-	return strings.EqualFold(strings.TrimSpace(proto), "https")
+	return a.RequestIsHTTPS(r)
 }
 
 func (a *Auth) setSessionCookie(w http.ResponseWriter, r *http.Request, token string, expires time.Time, maxAge int) {
@@ -112,23 +116,9 @@ func (a *Auth) ClearSessionCookie(w http.ResponseWriter, r *http.Request) {
 	a.setSessionCookie(w, r, "", time.Unix(1, 0), -1)
 }
 
-func (a *Auth) Authenticated(r *http.Request, now time.Time) bool {
-	c, err := r.Cookie(sessionCookieName)
-	if err != nil {
-		return false
-	}
-	return a.ValidSession(c.Value, now)
-}
-
 func hashToken(token string) string {
 	h := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(h[:])
-}
-
-func constantTimeEqual(a, b string) bool {
-	ha := sha256.Sum256([]byte(a))
-	hb := sha256.Sum256([]byte(b))
-	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
 }
 
 type limitEntry struct {
@@ -167,19 +157,34 @@ func (l *loginLimiter) fail(key string, now time.Time) {
 	defer l.mu.Unlock()
 	e, ok := l.entries[key]
 	if !ok || now.Sub(e.windowStart) > loginWindow {
+		if !ok && len(l.entries) >= maxLimiterEntries {
+			// Keep memory bounded under a distributed attack: drop expired
+			// entries first, then evict the oldest window if still full.
+			for k, v := range l.entries {
+				if now.Sub(v.windowStart) > loginWindow && (v.blockedUntil.IsZero() || !now.Before(v.blockedUntil)) {
+					delete(l.entries, k)
+				}
+			}
+			for len(l.entries) >= maxLimiterEntries {
+				oldestKey := ""
+				var oldest time.Time
+				for k, v := range l.entries {
+					if oldestKey == "" || v.windowStart.Before(oldest) {
+						oldestKey, oldest = k, v.windowStart
+					}
+				}
+				if oldestKey == "" {
+					break
+				}
+				delete(l.entries, oldestKey)
+			}
+		}
 		e = &limitEntry{windowStart: now}
 		l.entries[key] = e
 	}
 	e.failures++
 	if e.failures >= loginMaxFailures {
 		e.blockedUntil = now.Add(loginWindow)
-	}
-	if len(l.entries) > 1024 {
-		for k, v := range l.entries {
-			if now.Sub(v.windowStart) > loginWindow && (v.blockedUntil.IsZero() || now.After(v.blockedUntil)) {
-				delete(l.entries, k)
-			}
-		}
 	}
 }
 
@@ -189,9 +194,7 @@ func (l *loginLimiter) reset(key string) {
 	delete(l.entries, key)
 }
 
-// remoteHost is the address the TCP connection came from. It is used for
-// login throttling so clients cannot bypass the limit with a spoofed
-// X-Forwarded-For header.
+// remoteHost is the address the TCP connection came from.
 func remoteHost(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -200,18 +203,76 @@ func remoteHost(r *http.Request) string {
 	return host
 }
 
-// requestIP is the best-effort client address for display on the dashboard.
-// Coolify/Traefik sets X-Forwarded-For, so prefer that when it parses as an IP.
-func requestIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		first := strings.TrimSpace(strings.Split(xff, ",")[0])
-		if net.ParseIP(first) != nil {
-			return first
+func parseIP(value string) net.IP {
+	return net.ParseIP(strings.TrimSpace(value))
+}
+
+// clientIP returns the best available client address. Forwarded headers are
+// only used from trusted proxies; the right-most X-Forwarded-For entry is the
+// one appended by the nearest trusted proxy.
+func clientIP(r *http.Request, trustProxy bool) string {
+	if trustProxy {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				if ip := parseIP(parts[i]); ip != nil {
+					return ip.String()
+				}
+			}
+		}
+		if ip := parseIP(r.Header.Get("X-Real-IP")); ip != nil {
+			return ip.String()
 		}
 	}
 	host := remoteHost(r)
-	if len(host) > 64 {
-		host = host[:64]
+	if ip := parseIP(host); ip != nil {
+		return ip.String()
 	}
 	return host
+}
+
+// limiterKey buckets IPv6 clients by /64 so rotating addresses inside one
+// allocation cannot bypass login throttling, and strips IPv4-mapped forms.
+func limiterKey(ip string) string {
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return ip
+	}
+	if v4 := parsed.To4(); v4 != nil {
+		return v4.String()
+	}
+	return parsed.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
+func (s *Server) requestIP(r *http.Request) string {
+	return clientIP(r, s.auth.TrustsProxy(r))
+}
+
+// sameOriginRequest blocks cross-site browser requests against authenticated
+// cookie endpoints and auth actions. Non-browser clients (no Origin and no
+// Sec-Fetch-Site headers) are unaffected.
+func sameOriginRequest(r *http.Request) bool {
+	if site := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); site != "" {
+		if site != "same-origin" && site != "none" {
+			return false
+		}
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	allowed := []string{r.Host}
+	if xfh := r.Header.Get("X-Forwarded-Host"); xfh != "" {
+		allowed = append(allowed, strings.TrimSpace(strings.Split(xfh, ",")[0]))
+	}
+	for _, host := range allowed {
+		if host != "" && strings.EqualFold(u.Host, host) {
+			return true
+		}
+	}
+	return false
 }

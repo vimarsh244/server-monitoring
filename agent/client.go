@@ -12,6 +12,7 @@ const (
 	statusBadRequest   = 400
 	statusUnauthorized = 401
 	statusForbidden    = 403
+	statusNotFound     = 404
 )
 
 type Process struct {

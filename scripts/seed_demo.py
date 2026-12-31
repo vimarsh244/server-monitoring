@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS devices (
     id                TEXT PRIMARY KEY,
     name              TEXT NOT NULL COLLATE NOCASE UNIQUE,
     token_hash        TEXT NOT NULL UNIQUE,
+    enroll_key_hash   TEXT,
     created_at        INTEGER NOT NULL,
     last_seen         INTEGER,
     last_ip           TEXT NOT NULL DEFAULT '',
@@ -51,6 +52,7 @@ CREATE TABLE IF NOT EXISTS devices (
     agent_version     TEXT NOT NULL DEFAULT '',
     interval_override INTEGER
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_enroll_key_hash ON devices(enroll_key_hash) WHERE enroll_key_hash IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS reports (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -74,7 +76,14 @@ CREATE TABLE IF NOT EXISTS device_processes (
     top_cpu   TEXT NOT NULL DEFAULT '[]',
     top_mem   TEXT NOT NULL DEFAULT '[]'
 );
-PRAGMA user_version = 1;
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash  TEXT PRIMARY KEY,
+    password_fp TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+PRAGMA user_version = 2;
 """
 
 GIB = 1024 ** 3

@@ -55,9 +55,6 @@ type Collector struct {
 }
 
 func newCollector() (*Collector, error) {
-	if _, err := os.Stat("/proc/stat"); err != nil {
-		return nil, fmt.Errorf("read /proc/stat: %w", err)
-	}
 	cores := runtime.NumCPU()
 	if cores < 1 {
 		cores = 1
@@ -107,12 +104,16 @@ func (c *Collector) ensureBuffers() {
 	}
 }
 
+// Collect reads every available metric. Sources that are unreadable on a
+// restricted system (for example /proc/stat, /proc/loadavg or /proc/uptime on
+// Android/Termux, or a hardened /proc mount) simply report zero instead of
+// failing the whole report, so memory, disk and readable process data still
+// reach the hub.
 func (c *Collector) Collect() (Metrics, error) {
 	c.ensureBuffers()
 	// A directory fd lets every read below use openat relative to procPath,
 	// skipping two path components per process. If procPath cannot be opened
-	// as a directory (restricted proc mounts), fall back to absolute reads and
-	// empty process lists, matching the previous os.ReadDir behaviour.
+	// as a directory (restricted proc mounts), fall back to absolute reads.
 	dirfd, err := syscall.Open(c.procPath, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		dirfd = -1
@@ -121,51 +122,47 @@ func (c *Collector) Collect() (Metrics, error) {
 		defer syscall.Close(dirfd)
 	}
 
-	nowCPU, err := c.readCPUTimes(dirfd)
-	if err != nil {
-		return Metrics{}, err
-	}
-	if !c.hasBaseline {
+	var deltaTotal uint64
+	cpuPct := 0.0
+	nowCPU, cpuErr := c.readCPUTimes(dirfd)
+	if cpuErr == nil && !c.hasBaseline {
 		// First run: take a 100 ms baseline so CPU numbers are real even for
 		// a one-shot report. The long-lived agent only takes this hit once.
 		baseCPU := nowCPU
 		clear(c.prevProc)
 		c.snapshotProcTicks(dirfd, c.prevProc)
 		time.Sleep(100 * time.Millisecond)
-		nowCPU, err = c.readCPUTimes(dirfd)
-		if err != nil {
-			return Metrics{}, err
+		if next, err := c.readCPUTimes(dirfd); err == nil {
+			nowCPU = next
+			if dirfd >= 0 {
+				// snapshotProcTicks and collectProcesses both enumerate the
+				// directory; rewind between the two getdents passes.
+				_, _ = syscall.Seek(dirfd, 0, 0)
+			}
+			c.prevCPU = baseCPU
+			c.hasBaseline = true
+		} else {
+			cpuErr = err
 		}
-		if dirfd >= 0 {
-			// snapshotProcTicks and collectProcesses both enumerate the
-			// directory; rewind between the two getdents passes.
-			_, _ = syscall.Seek(dirfd, 0, 0)
+	}
+	if cpuErr == nil {
+		var deltaIdle uint64
+		if nowCPU.total >= c.prevCPU.total {
+			deltaTotal = nowCPU.total - c.prevCPU.total
 		}
-		c.prevCPU = baseCPU
-		c.hasBaseline = true
+		if nowCPU.idle >= c.prevCPU.idle {
+			deltaIdle = nowCPU.idle - c.prevCPU.idle
+		}
+		if deltaTotal > 0 && deltaIdle <= deltaTotal {
+			cpuPct = float64(deltaTotal-deltaIdle) / float64(deltaTotal) * 100
+		}
+		c.prevCPU = nowCPU
 	}
 
-	var deltaTotal, deltaIdle uint64
-	if nowCPU.total >= c.prevCPU.total {
-		deltaTotal = nowCPU.total - c.prevCPU.total
-	}
-	if nowCPU.idle >= c.prevCPU.idle {
-		deltaIdle = nowCPU.idle - c.prevCPU.idle
-	}
-	c.prevCPU = nowCPU
-
-	cpuPct := 0.0
-	if deltaTotal > 0 && deltaIdle <= deltaTotal {
-		cpuPct = float64(deltaTotal-deltaIdle) / float64(deltaTotal) * 100
-	}
-
-	memTotal, memAvail, err := c.readMeminfo(dirfd)
-	if err != nil {
-		return Metrics{}, err
-	}
 	memUsed := uint64(0)
 	memPct := 0.0
-	if memTotal > 0 {
+	memTotal, memAvail, memErr := c.readMeminfo(dirfd)
+	if memErr == nil && memTotal > 0 {
 		if memAvail > memTotal {
 			memAvail = memTotal
 		}
@@ -173,28 +170,27 @@ func (c *Collector) Collect() (Metrics, error) {
 		memPct = float64(memUsed) / float64(memTotal) * 100
 	}
 
-	diskTotal, diskUsed, diskAvail, err := readDisk("/")
-	if err != nil {
-		return Metrics{}, err
-	}
 	diskPct := 0.0
-	if denom := diskUsed + diskAvail; denom > 0 {
-		diskPct = float64(diskUsed) / float64(denom) * 100
+	diskTotal, diskUsed, diskAvail, diskErr := readDisk("/")
+	if diskErr == nil {
+		if denom := diskUsed + diskAvail; denom > 0 {
+			diskPct = float64(diskUsed) / float64(denom) * 100
+		}
 	}
 
-	load1, err := c.readLoad1(dirfd)
-	if err != nil {
-		return Metrics{}, err
+	load1, loadErr := c.readLoad1(dirfd)
+	if loadErr != nil {
+		load1 = 0
 	}
-	uptime, err := c.readUptime(dirfd)
-	if err != nil {
-		return Metrics{}, err
+	uptime, uptimeErr := c.readUptime(dirfd)
+	if uptimeErr != nil {
+		uptime = 0
 	}
 
 	topCPU, topMem := c.collectProcesses(dirfd, deltaTotal)
 
 	return Metrics{
-		CPU:       round2(cpuPct),
+		CPU:       round2(clampPct(cpuPct)),
 		Mem:       round2(clampPct(memPct)),
 		Disk:      round2(clampPct(diskPct)),
 		MemUsed:   int64(memUsed),

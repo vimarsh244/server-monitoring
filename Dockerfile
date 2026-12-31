@@ -22,19 +22,26 @@ RUN mkdir -p server/agentbin && \
 
 # ---------- runtime ----------
 FROM alpine:3.23
-RUN apk add --no-cache ca-certificates tzdata su-exec && \
+# sqlite is included so the backup command documented in the README works
+# inside the container. No su-exec is needed: the image runs as non-root.
+RUN apk add --no-cache ca-certificates tzdata sqlite && \
     addgroup -S -g 10001 vitals && \
     adduser -S -D -H -u 10001 -G vitals vitals && \
-    mkdir -p /data && chown vitals:vitals /data
+    install -d -m 0700 -o vitals -g vitals /data
 
+WORKDIR /app
 COPY --from=build /out/vitals /usr/local/bin/vitals
-COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-RUN chmod 0755 /usr/local/bin/vitals /usr/local/bin/docker-entrypoint.sh
+COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 ENV PORT=8080 \
     VITALS_DB=/data/vitals.db
 VOLUME ["/data"]
 EXPOSE 8080
+
+# The hub runs as UID/GID 10001 from the first instruction. A named volume
+# mounted at /data inherits this ownership; a host bind mount must be owned by
+# 10001:10001 (see README).
+USER 10001:10001
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
   CMD wget -q -O /dev/null "http://127.0.0.1:${PORT}/healthz" || exit 1

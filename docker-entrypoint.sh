@@ -1,16 +1,22 @@
 #!/bin/sh
-# Start as root only long enough to make a mounted /data volume writable, then
-# drop to the unprivileged "vitals" user. If the container is already running
-# as a non-root user, it simply starts the hub as that user.
+# Keep the container unprivileged: this image runs as UID/GID 10001 (vitals).
+# No root step, no chown. A host bind mount at /data must be writable by
+# 10001:10001 (a named Docker volume inherits the right ownership).
 set -eu
 
 DB_PATH="${VITALS_DB:-/data/vitals.db}"
-
-if [ "$(id -u)" = "0" ]; then
-  DATA_DIR="$(dirname "$DB_PATH")"
-  mkdir -p "$DATA_DIR"
-  chown -R vitals:vitals "$DATA_DIR" 2>/dev/null || true
-  exec su-exec vitals:vitals /usr/local/bin/vitals "$@"
-fi
+case "$DB_PATH" in
+  /*) ;;
+  *)
+    echo "vitals: VITALS_DB must be an absolute path inside the container (got '$DB_PATH')" >&2
+    exit 1
+    ;;
+esac
+case "${DB_PATH%/}" in
+  ""|/data)
+    echo "vitals: VITALS_DB must point to a file below /data, not to the directory itself" >&2
+    exit 1
+    ;;
+esac
 
 exec /usr/local/bin/vitals "$@"
