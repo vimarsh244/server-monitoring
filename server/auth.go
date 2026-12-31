@@ -250,8 +250,11 @@ func (s *Server) requestIP(r *http.Request) string {
 
 // sameOriginRequest blocks cross-site browser requests against authenticated
 // cookie endpoints and auth actions. Non-browser clients (no Origin and no
-// Sec-Fetch-Site headers) are unaffected.
-func sameOriginRequest(r *http.Request) bool {
+// Sec-Fetch-Site headers) are unaffected. X-Forwarded-Host is only honoured
+// when trustProxy is true (the request came from a trusted reverse proxy), so
+// an untrusted client cannot make its own Origin pass as same-origin by
+// supplying that header.
+func sameOriginRequest(r *http.Request, trustProxy bool) bool {
 	if site := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); site != "" {
 		if site != "same-origin" && site != "none" {
 			return false
@@ -266,7 +269,7 @@ func sameOriginRequest(r *http.Request) bool {
 		return false
 	}
 	allowed := []string{r.Host}
-	if xfh := r.Header.Get("X-Forwarded-Host"); xfh != "" {
+	if xfh := r.Header.Get("X-Forwarded-Host"); trustProxy && xfh != "" {
 		allowed = append(allowed, strings.TrimSpace(strings.Split(xfh, ",")[0]))
 	}
 	for _, host := range allowed {

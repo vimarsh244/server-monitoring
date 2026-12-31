@@ -162,6 +162,12 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		h.Set("Referrer-Policy", "same-origin")
 		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 		h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+		h.Set("Cross-Origin-Opener-Policy", "same-origin")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		// Authenticated JSON, errors, redirects and side-effect-only responses
+		// (204) must never be stored by browsers or shared caches. Static
+		// asset handlers replace this with their own explicit cache policy.
+		h.Set("Cache-Control", "no-store")
 		if s.auth.RequestIsHTTPS(r) {
 			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
@@ -209,7 +215,7 @@ func (s *Server) authed(next http.HandlerFunc) http.HandlerFunc {
 		switch r.Method {
 		case http.MethodGet, http.MethodHead, http.MethodOptions:
 		default:
-			if !sameOriginRequest(r) {
+			if !sameOriginRequest(r, s.auth.TrustsProxy(r)) {
 				writeError(w, http.StatusForbidden, "Cross-origin request rejected.")
 				return
 			}
@@ -231,7 +237,13 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 			jsonBufferPool.Put(buf)
 		}
 	}()
-	_ = json.NewEncoder(buf).Encode(v)
+	if err := json.NewEncoder(buf).Encode(v); err != nil {
+		// A value that cannot be encoded (for example NaN) must never become
+		// an empty 2xx response: fall back to a generic JSON error instead.
+		buf.Reset()
+		status = http.StatusInternalServerError
+		_ = json.NewEncoder(buf).Encode(map[string]string{"error": "Something went wrong on the hub."})
+	}
 	h := w.Header()
 	h.Set("Content-Type", "application/json; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
