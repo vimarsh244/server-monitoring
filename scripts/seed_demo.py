@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS reports (
     uptime     INTEGER NOT NULL DEFAULT 0,
     cores      INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS idx_reports_device_ts ON reports(device_id, ts);
+CREATE INDEX IF NOT EXISTS idx_reports_device_ts_metrics ON reports(device_id, ts, id, cpu, mem, disk, load1);
 CREATE INDEX IF NOT EXISTS idx_reports_ts ON reports(ts);
 CREATE TABLE IF NOT EXISTS device_processes (
     device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
@@ -83,7 +83,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at  INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 """
 
 GIB = 1024 ** 3

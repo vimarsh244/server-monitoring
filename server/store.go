@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -23,7 +24,7 @@ var (
 	ErrNameTaken = errors.New("a machine with that name already exists")
 )
 
-const schemaVersion = 2
+const schemaVersion = 3
 
 const schemaSQL = `
 CREATE TABLE IF NOT EXISTS settings (
@@ -70,7 +71,9 @@ CREATE TABLE IF NOT EXISTS reports (
 	uptime     INTEGER NOT NULL DEFAULT 0,
 	cores      INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS idx_reports_device_ts ON reports(device_id, ts);
+-- Covering index: series and sparkline queries read cpu/mem/disk/load1
+-- straight from the index instead of looking up each report row.
+CREATE INDEX IF NOT EXISTS idx_reports_device_ts_metrics ON reports(device_id, ts, id, cpu, mem, disk, load1);
 CREATE INDEX IF NOT EXISTS idx_reports_ts ON reports(ts);
 
 -- Only the newest process list is useful, so it lives outside the history
@@ -92,8 +95,31 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
 `
 
+// migrateCoveringIndexSQL swaps the old (device_id, ts) index for a covering
+// index that also holds the columns read by series queries.
+const migrateCoveringIndexSQL = `
+CREATE INDEX IF NOT EXISTS idx_reports_device_ts_metrics ON reports(device_id, ts, id, cpu, mem, disk, load1);
+DROP INDEX IF EXISTS idx_reports_device_ts;
+`
+
+// migratePrivacySQL adds per-machine enrollment keys and server-side sessions.
+const migratePrivacySQL = `
+ALTER TABLE devices ADD COLUMN enroll_key_hash TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_enroll_key_hash ON devices(enroll_key_hash) WHERE enroll_key_hash IS NOT NULL;
+CREATE TABLE IF NOT EXISTS sessions (
+	token_hash  TEXT PRIMARY KEY,
+	password_fp TEXT NOT NULL,
+	created_at  INTEGER NOT NULL,
+	expires_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+`
+
 type Store struct {
 	db *sql.DB
+
+	stmtMu sync.Mutex
+	stmts  map[string]*sql.Stmt
 }
 
 type Settings struct {
@@ -190,7 +216,7 @@ func openStore(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, stmts: make(map[string]*sql.Stmt)}, nil
 }
 
 // secureDBFiles keeps the database, WAL and shared-memory files readable only
@@ -230,16 +256,29 @@ func migrate(ctx context.Context, db *sql.DB) error {
 			return fmt.Errorf("apply schema: %w", err)
 		}
 	case 1:
-		// v1 -> v2: per-machine enrollment keys. Existing machines keep their
-		// history and device tokens; an install key can be generated from the
-		// dashboard when a machine needs to be (re)installed.
-		if _, err := tx.ExecContext(ctx, `ALTER TABLE devices ADD COLUMN enroll_key_hash TEXT`); err != nil {
-			return fmt.Errorf("migrate v1 to v2: %w", err)
+		// v1 -> v3: add per-machine enrollment keys + server-side sessions,
+		// and replace the old (device_id, ts) index with the covering index.
+		if _, err := tx.ExecContext(ctx, migratePrivacySQL); err != nil {
+			return fmt.Errorf("migrate v1 privacy schema: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_enroll_key_hash ON devices(enroll_key_hash) WHERE enroll_key_hash IS NOT NULL`); err != nil {
-			return fmt.Errorf("migrate v1 to v2 index: %w", err)
+		if _, err := tx.ExecContext(ctx, migrateCoveringIndexSQL); err != nil {
+			return fmt.Errorf("migrate v1 covering index: %w", err)
+		}
+	case 2:
+		// A v2 database may come from either the privacy-only migration
+		// (enrollment keys + sessions) or the covering-index-only migration.
+		// Apply whichever half is missing so both upgrade cleanly.
+		var hasEnrollColumn int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('devices') WHERE name = 'enroll_key_hash'`).Scan(&hasEnrollColumn); err != nil {
+			return fmt.Errorf("inspect v2 schema: %w", err)
+		}
+		if hasEnrollColumn == 0 {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE devices ADD COLUMN enroll_key_hash TEXT`); err != nil {
+				return fmt.Errorf("migrate v2 enrollment column: %w", err)
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `
+			CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_enroll_key_hash ON devices(enroll_key_hash) WHERE enroll_key_hash IS NOT NULL;
 			CREATE TABLE IF NOT EXISTS sessions (
 				token_hash  TEXT PRIMARY KEY,
 				password_fp TEXT NOT NULL,
@@ -247,7 +286,10 @@ func migrate(ctx context.Context, db *sql.DB) error {
 				expires_at  INTEGER NOT NULL
 			);
 			CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);`); err != nil {
-			return fmt.Errorf("migrate v1 to v2 sessions: %w", err)
+			return fmt.Errorf("migrate v2 privacy schema: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, migrateCoveringIndexSQL); err != nil {
+			return fmt.Errorf("migrate v2 covering index: %w", err)
 		}
 	default:
 		return fmt.Errorf("no migration path from database schema version %d", version)
@@ -258,11 +300,57 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	return tx.Commit()
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	s.stmtMu.Lock()
+	stmts := s.stmts
+	s.stmts = nil
+	s.stmtMu.Unlock()
+	for _, st := range stmts {
+		_ = st.Close()
+	}
+	return s.db.Close()
+}
+
+// prepared returns a cached prepared statement for key, preparing query on
+// first use. Caching matters because SQLite has to parse and compile every
+// statement it receives, and this hub runs a handful of hot read queries on
+// every dashboard poll. Keys are a bounded set (fixed queries plus series
+// bucket counts of at most a couple hundred), so the cache cannot grow without
+// bound. Statements are safe for concurrent use and closed in Store.Close.
+func (s *Store) prepared(ctx context.Context, key, query string) (*sql.Stmt, error) {
+	s.stmtMu.Lock()
+	st := s.stmts[key]
+	s.stmtMu.Unlock()
+	if st != nil {
+		return st, nil
+	}
+	st, err := s.db.PrepareContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	s.stmtMu.Lock()
+	if existing := s.stmts[key]; existing != nil {
+		s.stmtMu.Unlock()
+		_ = st.Close()
+		return existing, nil
+	}
+	if s.stmts == nil {
+		s.stmts = make(map[string]*sql.Stmt)
+	}
+	s.stmts[key] = st
+	s.stmtMu.Unlock()
+	return st, nil
+}
+
+const settingsSQL = `SELECT key, value FROM settings`
 
 func (s *Store) GetSettings(ctx context.Context) (Settings, error) {
 	out := Settings{IntervalSeconds: 30, OfflineAfterMisses: 3, RetentionDays: 30, ConfigVersion: 1}
-	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM settings`)
+	stmt, err := s.prepared(ctx, "settings", settingsSQL)
+	if err != nil {
+		return out, err
+	}
+	rows, err := stmt.QueryContext(ctx)
 	if err != nil {
 		return out, err
 	}
@@ -405,22 +493,6 @@ func (s *Store) CreateDevice(ctx context.Context, name, enrollKeyHash string, no
 	return s.GetDevice(ctx, id)
 }
 
-// GetDeviceByEnrollKeyHash finds the single machine that owns an enrollment
-// key. Enrollment keys are scoped to one device and can never enroll another.
-func (s *Store) GetDeviceByEnrollKeyHash(ctx context.Context, hash string) (*Device, error) {
-	if hash == "" {
-		return nil, ErrNotFound
-	}
-	d, err := scanDevice(s.db.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE enroll_key_hash = ?`, hash))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &d, nil
-}
-
 // BindDevice records an agent's first contact (or re-enrollment with the same
 // machine key): it issues a fresh device token and stores host metadata.
 func (s *Store) BindDevice(ctx context.Context, id string, meta EnrollMeta) (*Device, error) {
@@ -483,8 +555,19 @@ func scanDevice(sc scanner) (Device, error) {
 	return d, nil
 }
 
+const (
+	deviceByIDSQL        = `SELECT ` + deviceColumns + ` FROM devices WHERE id = ?`
+	deviceByTokenSQL     = `SELECT ` + deviceColumns + ` FROM devices WHERE token_hash = ?`
+	deviceByEnrollKeySQL = `SELECT ` + deviceColumns + ` FROM devices WHERE enroll_key_hash = ?`
+	listDevicesSQL       = `SELECT ` + deviceColumns + ` FROM devices ORDER BY name COLLATE NOCASE ASC`
+)
+
 func (s *Store) GetDevice(ctx context.Context, id string) (*Device, error) {
-	d, err := scanDevice(s.db.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE id = ?`, id))
+	stmt, err := s.prepared(ctx, "device-by-id", deviceByIDSQL)
+	if err != nil {
+		return nil, err
+	}
+	d, err := scanDevice(stmt.QueryRowContext(ctx, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -495,7 +578,29 @@ func (s *Store) GetDevice(ctx context.Context, id string) (*Device, error) {
 }
 
 func (s *Store) GetDeviceByTokenHash(ctx context.Context, hash string) (*Device, error) {
-	d, err := scanDevice(s.db.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE token_hash = ?`, hash))
+	stmt, err := s.prepared(ctx, "device-by-token", deviceByTokenSQL)
+	if err != nil {
+		return nil, err
+	}
+	d, err := scanDevice(stmt.QueryRowContext(ctx, hash))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &d, nil
+}
+
+func (s *Store) GetDeviceByEnrollKeyHash(ctx context.Context, hash string) (*Device, error) {
+	if hash == "" {
+		return nil, ErrNotFound
+	}
+	stmt, err := s.prepared(ctx, "device-by-enroll-key", deviceByEnrollKeySQL)
+	if err != nil {
+		return nil, err
+	}
+	d, err := scanDevice(stmt.QueryRowContext(ctx, hash))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -506,7 +611,11 @@ func (s *Store) GetDeviceByTokenHash(ctx context.Context, hash string) (*Device,
 }
 
 func (s *Store) ListDevices(ctx context.Context) ([]Device, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+deviceColumns+` FROM devices ORDER BY name COLLATE NOCASE ASC`)
+	stmt, err := s.prepared(ctx, "list-devices", listDevicesSQL)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := stmt.QueryContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -606,14 +715,20 @@ func nonNilProcesses(p []Process) []Process {
 	return p
 }
 
+const latestReportSQL = `
+	SELECT r.ts, r.cpu, r.mem, r.disk, r.mem_used, r.mem_total, r.disk_used, r.disk_total, r.load1, r.uptime, r.cores,
+	       COALESCE(p.top_cpu, '[]'), COALESCE(p.top_mem, '[]')
+	FROM reports r LEFT JOIN device_processes p ON p.device_id = r.device_id
+	WHERE r.device_id = ? ORDER BY r.ts DESC, r.id DESC LIMIT 1`
+
 func (s *Store) GetLatestReport(ctx context.Context, deviceID string) (*Report, error) {
 	var r Report
 	var topCPU, topMem string
-	err := s.db.QueryRowContext(ctx, `
-		SELECT r.ts, r.cpu, r.mem, r.disk, r.mem_used, r.mem_total, r.disk_used, r.disk_total, r.load1, r.uptime, r.cores,
-		       COALESCE(p.top_cpu, '[]'), COALESCE(p.top_mem, '[]')
-		FROM reports r LEFT JOIN device_processes p ON p.device_id = r.device_id
-		WHERE r.device_id = ? ORDER BY r.ts DESC, r.id DESC LIMIT 1`, deviceID).
+	stmt, err := s.prepared(ctx, "latest-report", latestReportSQL)
+	if err != nil {
+		return nil, err
+	}
+	err = stmt.QueryRowContext(ctx, deviceID).
 		Scan(&r.TS, &r.CPU, &r.Mem, &r.Disk, &r.MemUsed, &r.MemTotal, &r.DiskUsed, &r.DiskTotal, &r.Load1, &r.Uptime, &r.Cores, &topCPU, &topMem)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

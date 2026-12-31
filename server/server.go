@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
@@ -15,6 +16,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -30,13 +32,64 @@ var agentBinaries = map[string]bool{
 	"vitals-agent-linux-armv7": true,
 }
 
+// webAsset is an embedded static file read once at startup so requests do
+// not re-read and re-decompress the embed FS, and so assets can carry an ETag
+// for cheap 304 revalidation.
+type webAsset struct {
+	data         []byte
+	contentType  string
+	cacheControl string
+	etag         string
+}
+
+func loadWebAssets(webFS fs.FS) (map[string]webAsset, error) {
+	assets := make(map[string]webAsset)
+	err := fs.WalkDir(webFS, ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := fs.ReadFile(webFS, name)
+		if err != nil {
+			return err
+		}
+		ext := strings.ToLower(path.Ext(name))
+		ctype := mime.TypeByExtension(ext)
+		cache := "no-cache"
+		switch ext {
+		case ".html":
+			ctype = "text/html; charset=utf-8"
+		case ".js":
+			ctype = "text/javascript; charset=utf-8"
+		case ".css":
+			ctype = "text/css; charset=utf-8"
+		case ".svg":
+			ctype = "image/svg+xml"
+		case ".woff2":
+			ctype = "font/woff2"
+			cache = "public, max-age=86400"
+		}
+		sum := sha256.Sum256(data)
+		assets[name] = webAsset{
+			data:         data,
+			contentType:  ctype,
+			cacheControl: cache,
+			etag:         `"` + hex.EncodeToString(sum[:12]) + `"`,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return assets, nil
+}
+
 type Server struct {
 	cfg           Config
 	store         *Store
 	auth          *Auth
 	logger        *slog.Logger
 	now           func() time.Time
-	webFS         fs.FS
+	webAssets     map[string]webAsset
 	agentFS       fs.FS
 	mux           *http.ServeMux
 	reportLimiter *reportLimiter
@@ -44,6 +97,10 @@ type Server struct {
 
 func newServer(cfg Config, store *Store, logger *slog.Logger) *Server {
 	webFS, err := fs.Sub(webEmbed, "web")
+	if err != nil {
+		panic(err)
+	}
+	webAssets, err := loadWebAssets(webFS)
 	if err != nil {
 		panic(err)
 	}
@@ -57,7 +114,7 @@ func newServer(cfg Config, store *Store, logger *slog.Logger) *Server {
 		auth:          newAuth(cfg.AdminPassword, cfg.CookieSecure, cfg.TrustProxy),
 		logger:        logger,
 		now:           time.Now,
-		webFS:         webFS,
+		webAssets:     webAssets,
 		agentFS:       agentFS,
 		reportLimiter: newReportLimiter(),
 	}
@@ -161,11 +218,26 @@ func (s *Server) authed(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+var jsonBufferPool = sync.Pool{
+	New: func() any { return bytes.NewBuffer(make([]byte, 0, 8<<10)) },
+}
+
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
+	buf := jsonBufferPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		// Do not retain buffers that grew for an unusually large response.
+		if buf.Cap() <= 64<<10 {
+			jsonBufferPool.Put(buf)
+		}
+	}()
+	_ = json.NewEncoder(buf).Encode(v)
+	h := w.Header()
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	h.Set("Content-Length", strconv.Itoa(buf.Len()))
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(buf.Bytes())
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {
@@ -226,51 +298,58 @@ func (s *Server) handleWeb(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveWebFile(w http.ResponseWriter, r *http.Request, name string) {
-	data, err := fs.ReadFile(s.webFS, name)
-	if err != nil {
+	asset, ok := s.webAssets[name]
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	ext := strings.ToLower(path.Ext(name))
-	ctype := mime.TypeByExtension(ext)
-	switch ext {
-	case ".html":
-		ctype = "text/html; charset=utf-8"
-		w.Header().Set("Cache-Control", "no-cache")
-	case ".js":
-		ctype = "text/javascript; charset=utf-8"
-		w.Header().Set("Cache-Control", "no-cache")
-	case ".css":
-		ctype = "text/css; charset=utf-8"
-		w.Header().Set("Cache-Control", "no-cache")
-	case ".svg":
-		ctype = "image/svg+xml"
-		w.Header().Set("Cache-Control", "no-cache")
-	case ".woff2":
-		ctype = "font/woff2"
-		w.Header().Set("Cache-Control", "public, max-age=86400")
+	s.serveWebAsset(w, r, asset)
+}
+
+func etagMatches(header, etag string) bool {
+	if header == "" || etag == "" {
+		return false
 	}
-	if ctype != "" {
-		w.Header().Set("Content-Type", ctype)
+	for _, candidate := range strings.Split(header, ",") {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "*" || strings.TrimPrefix(candidate, "W/") == etag {
+			return true
+		}
 	}
+	return false
+}
+
+func (s *Server) serveWebAsset(w http.ResponseWriter, r *http.Request, asset webAsset) {
+	h := w.Header()
+	if asset.contentType != "" {
+		h.Set("Content-Type", asset.contentType)
+	}
+	if asset.cacheControl != "" {
+		h.Set("Cache-Control", asset.cacheControl)
+	}
+	if asset.etag != "" {
+		h.Set("ETag", asset.etag)
+	}
+	if etagMatches(r.Header.Get("If-None-Match"), asset.etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	h.Set("Content-Length", strconv.Itoa(len(asset.data)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
-		_, _ = w.Write(data)
+		_, _ = w.Write(asset.data)
 	}
 }
 
 func (s *Server) handleInstallScript(w http.ResponseWriter, r *http.Request) {
-	data, err := fs.ReadFile(s.webFS, "install.sh")
-	if err != nil {
+	asset, ok := s.webAssets["install.sh"]
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(data)
-	}
+	asset.contentType = "text/x-shellscript; charset=utf-8"
+	asset.cacheControl = "no-cache"
+	s.serveWebAsset(w, r, asset)
 }
 
 func (s *Server) handleAgentDownload(w http.ResponseWriter, r *http.Request) {

@@ -429,6 +429,17 @@ The demo fleet has `atlas-01` (Ubuntu VM), `studio-vm` (Debian VM), `pixel-8` (A
 
 The images in `docs/screenshots/` were captured with Playwright from this demo database against a local hub (which is why `http://127.0.0.1:8787` appears in the dialogs).
 
+### Performance benchmarks
+
+The hub keeps its hot paths fast with a covering `(device_id, ts, id, cpu, mem, disk, load1)` index on `reports`, cached prepared statements for settings, device lookups, latest reports and series queries, an adaptive series query (prepared `GROUP BY` for short windows, per-bucket range scans for 24h+ windows so SQLite avoids a temp B-tree over every report), in-memory static assets with ETags/304s, and pooled JSON response buffers. Opening an older database upgrades the schema and indexes automatically (`PRAGMA user_version` 1 or 2 → 3).
+
+`server/perf_bench_test.go` benchmarks the overview, every device range, raw series bucketing, static assets, auth and report ingestion. Without setup it generates a deterministic 4-device fleet (7 days by default; set `VITALS_BENCH_DAYS=30` for ~345k rows), or benchmark against the seeded demo database directly:
+
+```bash
+python3 scripts/seed_demo.py /tmp/vitals-demo.db
+VITALS_BENCH_DB=/tmp/vitals-demo.db go test ./server -run '^$' -bench . -benchmem
+```
+
 ### Project layout
 
 ```
@@ -443,7 +454,7 @@ The images in `docs/screenshots/` were captured with Playwright from this demo d
 │   └── *_test.go              # parser, HTTP/TLS, JSON and performance tests
 ├── server/                    # vitals hub: Go HTTP server + SQLite
 │   ├── main.go / config.go    # env config, graceful shutdown
-│   ├── store.go / series.go   # schema v2 + migrations, sessions, series, ranges
+│   ├── store.go / series.go   # schema v3 + migrations, sessions, series, ranges
 │   ├── auth.go / ratelimit.go # password/session cookies, throttling, quotas, CSRF
 │   ├── handlers.go / server.go# JSON API, agent endpoints, security headers
 │   ├── web/                   # embedded dashboard + install.sh

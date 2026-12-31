@@ -898,6 +898,14 @@ func TestMigrateV1ToV2(t *testing.T) {
 			arch TEXT NOT NULL DEFAULT '', agent_version TEXT NOT NULL DEFAULT '', interval_override INTEGER
 		);
 		INSERT INTO devices (id, name, token_hash, created_at) VALUES ('old1', 'old-vm', 'oldhash', 123);
+		CREATE TABLE reports (
+			id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+			ts INTEGER NOT NULL, cpu REAL NOT NULL, mem REAL NOT NULL, disk REAL NOT NULL,
+			mem_used INTEGER NOT NULL DEFAULT 0, mem_total INTEGER NOT NULL DEFAULT 0,
+			disk_used INTEGER NOT NULL DEFAULT 0, disk_total INTEGER NOT NULL DEFAULT 0,
+			load1 REAL NOT NULL DEFAULT 0, uptime INTEGER NOT NULL DEFAULT 0, cores INTEGER NOT NULL DEFAULT 0
+		);
+		CREATE INDEX idx_reports_device_ts ON reports(device_id, ts);
 		PRAGMA user_version = 1;`); err != nil {
 		t.Fatal(err)
 	}
