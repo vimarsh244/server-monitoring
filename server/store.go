@@ -217,15 +217,20 @@ func openStore(path string) (*Store, error) {
 			return nil, fmt.Errorf("create database directory: %w", err)
 		}
 	}
-	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=auto_vacuum(2)"
+	// _txlock=immediate makes write transactions take the SQLite write lock
+	// at BEGIN, so concurrent writers wait on busy_timeout instead of failing
+	// with SQLITE_BUSY_SNAPSHOT when upgrading a deferred read snapshot.
+	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=auto_vacuum(2)&_txlock=immediate"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
-	// One connection keeps SQLite writes serialized, which is plenty for a
-	// personal fleet and avoids SQLITE_BUSY retries entirely.
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
+	// WAL lets readers run concurrently with the single writer. A small pool
+	// keeps long series reads from blocking dashboard polls and agent reports
+	// behind one connection, while bounded idle conns cap per-conn SQLite page
+	// caches. SQLite still serializes writes itself.
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(4)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -735,6 +740,16 @@ func (s *Store) DeleteDevice(ctx context.Context, id string) (bool, error) {
 	return n > 0, nil
 }
 
+const (
+	insertReportSQL = `
+		INSERT INTO reports (device_id, ts, cpu, mem, disk, mem_used, mem_total, disk_used, disk_total, load1, uptime, cores)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	upsertProcessesSQL = `
+		INSERT INTO device_processes (device_id, top_cpu, top_mem) VALUES (?, ?, ?)
+		ON CONFLICT(device_id) DO UPDATE SET top_cpu = excluded.top_cpu, top_mem = excluded.top_mem`
+	updateDeviceSeenSQL = `UPDATE devices SET last_seen = ?, last_ip = ?, agent_version = CASE WHEN ? <> '' THEN ? ELSE agent_version END WHERE id = ?`
+)
+
 func (s *Store) SaveReport(ctx context.Context, deviceID, ip, agentVersion string, rep ReportInput, now int64) error {
 	topCPU, err := json.Marshal(nonNilProcesses(rep.TopCPU))
 	if err != nil {
@@ -744,25 +759,33 @@ func (s *Store) SaveReport(ctx context.Context, deviceID, ip, agentVersion strin
 	if err != nil {
 		return err
 	}
+	// Ingest runs for every agent check-in, so reuse prepared write statements
+	// instead of making SQLite parse and compile three statements per report.
+	insertStmt, err := s.prepared(ctx, "save-report", insertReportSQL)
+	if err != nil {
+		return err
+	}
+	processStmt, err := s.prepared(ctx, "save-processes", upsertProcessesSQL)
+	if err != nil {
+		return err
+	}
+	deviceStmt, err := s.prepared(ctx, "save-device-seen", updateDeviceSeenSQL)
+	if err != nil {
+		return err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO reports (device_id, ts, cpu, mem, disk, mem_used, mem_total, disk_used, disk_total, load1, uptime, cores)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	if _, err := tx.StmtContext(ctx, insertStmt).ExecContext(ctx,
 		deviceID, now, rep.CPU, rep.Mem, rep.Disk, rep.MemUsed, rep.MemTotal, rep.DiskUsed, rep.DiskTotal, rep.Load1, rep.Uptime, rep.Cores); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO device_processes (device_id, top_cpu, top_mem) VALUES (?, ?, ?)
-		ON CONFLICT(device_id) DO UPDATE SET top_cpu = excluded.top_cpu, top_mem = excluded.top_mem`,
-		deviceID, string(topCPU), string(topMem)); err != nil {
+	if _, err := tx.StmtContext(ctx, processStmt).ExecContext(ctx, deviceID, string(topCPU), string(topMem)); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE devices SET last_seen = ?, last_ip = ?, agent_version = CASE WHEN ? <> '' THEN ? ELSE agent_version END WHERE id = ?`,
-		now, ip, agentVersion, agentVersion, deviceID); err != nil {
+	if _, err := tx.StmtContext(ctx, deviceStmt).ExecContext(ctx, now, ip, agentVersion, agentVersion, deviceID); err != nil {
 		return err
 	}
 	return tx.Commit()
