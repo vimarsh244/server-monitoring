@@ -1,0 +1,7 @@
+# Local/self-hosted convenience overlay: publishes the hub on loopback only.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build
+# If port 8080 is already in use on your machine, set VITALS_PORT=8081 in .env.
+services:
+  vitals:
+    ports:
+      - "127.0.0.1:${VITALS_PORT:-8080}:8080"

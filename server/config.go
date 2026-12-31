@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -15,27 +14,23 @@ type Config struct {
 	Addr          string
 	DBPath        string
 	AdminPassword string
-	AgentKey      string
-	SessionSecret []byte // nil means "derive a key from the admin password"
 	CookieSecure  string // "auto", "true" or "false"
+	TrustProxy    string // "auto", "true" or "false"
 	Version       string
 }
+
+const minAdminPasswordLength = 12
 
 func loadConfig() (Config, error) {
 	admin := os.Getenv("ADMIN_PASSWORD")
 	if admin == "" {
-		return Config{}, errors.New("ADMIN_PASSWORD is required (set it to a password of at least 8 characters)")
+		return Config{}, errors.New("ADMIN_PASSWORD is required (set it to a password of at least 12 characters)")
 	}
-	if len(admin) < 8 {
-		return Config{}, errors.New("ADMIN_PASSWORD must be at least 8 characters")
+	if len(admin) < minAdminPasswordLength {
+		return Config{}, fmt.Errorf("ADMIN_PASSWORD must be at least %d characters", minAdminPasswordLength)
 	}
-
-	agentKey := os.Getenv("AGENT_KEY")
-	if agentKey == "" {
-		return Config{}, errors.New("AGENT_KEY is required (set it to a random secret of at least 16 characters)")
-	}
-	if len(agentKey) < 16 {
-		return Config{}, errors.New("AGENT_KEY must be at least 16 characters")
+	if isPlaceholderSecret(admin) {
+		return Config{}, errors.New("ADMIN_PASSWORD still looks like an example value; generate a real password (for example: openssl rand -base64 24)")
 	}
 
 	port := envOr("PORT", "8080")
@@ -45,33 +40,47 @@ func loadConfig() (Config, error) {
 	addr := envOr("LISTEN_ADDR", ":"+port)
 
 	secure := strings.ToLower(envOr("COOKIE_SECURE", "auto"))
-	switch secure {
-	case "auto", "true", "false", "1", "0", "yes", "no":
-	default:
+	if !validToggle(secure) {
 		return Config{}, fmt.Errorf("COOKIE_SECURE must be auto, true or false, got %q", secure)
 	}
+	trustProxy := strings.ToLower(envOr("TRUST_PROXY", "auto"))
+	if !validToggle(trustProxy) {
+		return Config{}, fmt.Errorf("TRUST_PROXY must be auto, true or false, got %q", trustProxy)
+	}
 
-	cfg := Config{
+	return Config{
 		Addr:          addr,
 		DBPath:        envOr("VITALS_DB", "./data/vitals.db"),
 		AdminPassword: admin,
-		AgentKey:      agentKey,
 		CookieSecure:  secure,
+		TrustProxy:    trustProxy,
 		Version:       version,
+	}, nil
+}
+
+func validToggle(v string) bool {
+	switch v {
+	case "auto", "true", "false", "1", "0", "yes", "no":
+		return true
 	}
-	if s := os.Getenv("SESSION_SECRET"); s != "" {
-		if len(s) < 16 {
-			return Config{}, errors.New("SESSION_SECRET must be at least 16 characters when set")
+	return false
+}
+
+// isPlaceholderSecret rejects the obvious example values people copy from
+// documentation so a copy-without-edit deployment cannot go live with a
+// publicly known password.
+func isPlaceholderSecret(s string) bool {
+	v := strings.ToLower(strings.TrimSpace(s))
+	for _, marker := range []string{"change-me", "changeme", "replace-me", "your-password", "your_password", "example-password"} {
+		if strings.Contains(v, marker) {
+			return true
 		}
-		cfg.SessionSecret = []byte(s)
-	} else {
-		// Derive a stable key from the admin password. Combined with the
-		// password fingerprint in every signature, rotating ADMIN_PASSWORD
-		// invalidates all existing sessions.
-		h := sha256.Sum256([]byte("vitals-session-key\x00" + admin))
-		cfg.SessionSecret = h[:]
 	}
-	return cfg, nil
+	switch v {
+	case "password", "admin", "admin123", "password123", "secret", "letmein":
+		return true
+	}
+	return false
 }
 
 func envOr(key, fallback string) string {

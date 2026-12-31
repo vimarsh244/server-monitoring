@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -22,7 +23,7 @@ var (
 	ErrNameTaken = errors.New("a machine with that name already exists")
 )
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 const schemaSQL = `
 CREATE TABLE IF NOT EXISTS settings (
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS devices (
 	id                TEXT PRIMARY KEY,
 	name              TEXT NOT NULL COLLATE NOCASE UNIQUE,
 	token_hash        TEXT NOT NULL UNIQUE,
+	enroll_key_hash   TEXT,
 	created_at        INTEGER NOT NULL,
 	last_seen         INTEGER,
 	last_ip           TEXT NOT NULL DEFAULT '',
@@ -49,6 +51,9 @@ CREATE TABLE IF NOT EXISTS devices (
 	agent_version     TEXT NOT NULL DEFAULT '',
 	interval_override INTEGER
 );
+-- Each machine gets its own random enrollment key. Only its SHA-256 hash is
+-- stored, and it can enroll only the device row it belongs to.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_enroll_key_hash ON devices(enroll_key_hash) WHERE enroll_key_hash IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS reports (
 	id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -75,6 +80,16 @@ CREATE TABLE IF NOT EXISTS device_processes (
 	top_cpu   TEXT NOT NULL DEFAULT '[]',
 	top_mem   TEXT NOT NULL DEFAULT '[]'
 );
+
+-- Opaque admin sessions are stored hashed so logout and expiry can revoke
+-- them on the server. password_fp binds a session to the current password.
+CREATE TABLE IF NOT EXISTS sessions (
+	token_hash  TEXT PRIMARY KEY,
+	password_fp TEXT NOT NULL,
+	created_at  INTEGER NOT NULL,
+	expires_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
 `
 
 type Store struct {
@@ -151,7 +166,7 @@ func openStore(path string) (*Store, error) {
 			return nil, fmt.Errorf("create database directory: %w", err)
 		}
 	}
-	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
+	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=auto_vacuum(2)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -171,7 +186,24 @@ func openStore(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := secureDBFiles(path); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return &Store{db: db}, nil
+}
+
+// secureDBFiles keeps the database, WAL and shared-memory files readable only
+// by the hub user. Existing WAL/SHM files are tightened too; future ones are
+// created by SQLite with the database file's permissions.
+func secureDBFiles(path string) error {
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		err := os.Chmod(p, 0o600)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("secure database file %s: %w", p, err)
+		}
+	}
+	return nil
 }
 
 func migrate(ctx context.Context, db *sql.DB) error {
@@ -190,8 +222,35 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, schemaSQL); err != nil {
-		return fmt.Errorf("apply schema: %w", err)
+
+	switch version {
+	case 0:
+		// Fresh database: schemaSQL already includes every table and index.
+		if _, err := tx.ExecContext(ctx, schemaSQL); err != nil {
+			return fmt.Errorf("apply schema: %w", err)
+		}
+	case 1:
+		// v1 -> v2: per-machine enrollment keys. Existing machines keep their
+		// history and device tokens; an install key can be generated from the
+		// dashboard when a machine needs to be (re)installed.
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE devices ADD COLUMN enroll_key_hash TEXT`); err != nil {
+			return fmt.Errorf("migrate v1 to v2: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_enroll_key_hash ON devices(enroll_key_hash) WHERE enroll_key_hash IS NOT NULL`); err != nil {
+			return fmt.Errorf("migrate v1 to v2 index: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			CREATE TABLE IF NOT EXISTS sessions (
+				token_hash  TEXT PRIMARY KEY,
+				password_fp TEXT NOT NULL,
+				created_at  INTEGER NOT NULL,
+				expires_at  INTEGER NOT NULL
+			);
+			CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);`); err != nil {
+			return fmt.Errorf("migrate v1 to v2 sessions: %w", err)
+		}
+	default:
+		return fmt.Errorf("no migration path from database schema version %d", version)
 	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
 		return fmt.Errorf("set schema version: %w", err)
@@ -274,59 +333,31 @@ func deviceStatus(dev Device, settings Settings, now int64) string {
 	return "online"
 }
 
-func newDeviceID() (string, error) {
-	b := make([]byte, 8)
+func randomHex(nBytes int) (string, error) {
+	b := make([]byte, nBytes)
 	if _, err := rand.Read(b); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
 }
 
-// EnrollDevice creates a machine, or rotates the token of the machine with
-// the same name (which keeps its history when an agent is reinstalled).
-func (s *Store) EnrollDevice(ctx context.Context, meta EnrollMeta) (Device, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return Device{}, err
-	}
-	defer tx.Rollback()
+func newDeviceID() (string, error) {
+	return randomHex(8)
+}
 
-	var id string
-	err = tx.QueryRowContext(ctx, `SELECT id FROM devices WHERE name = ? COLLATE NOCASE`, meta.Name).Scan(&id)
-	switch {
-	case err == nil:
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE devices SET token_hash = ?, hostname = ?, os = ?, kernel = ?, arch = ?, agent_version = ?, last_ip = ?
-			WHERE id = ?`,
-			meta.TokenHash, meta.Hostname, meta.OS, meta.Kernel, meta.Arch, meta.AgentVersion, meta.LastIP, id); err != nil {
-			return Device{}, err
-		}
-	case errors.Is(err, sql.ErrNoRows):
-		id, err = newDeviceID()
-		if err != nil {
-			return Device{}, err
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO devices (id, name, token_hash, created_at, last_ip, hostname, os, kernel, arch, agent_version)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			id, meta.Name, meta.TokenHash, meta.Now, meta.LastIP, meta.Hostname, meta.OS, meta.Kernel, meta.Arch, meta.AgentVersion); err != nil {
-			return Device{}, err
-		}
-	default:
-		return Device{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return Device{}, err
-	}
-	dev, err := s.GetDevice(ctx, id)
+// placeholderTokenHash stores an unusable value in the unique token_hash
+// column while a machine has no device token (pending enrollment or after its
+// install key was rotated). Real token hashes are 64 hex characters, so a
+// colon-prefixed placeholder can never match a presented bearer token.
+func placeholderTokenHash(prefix string) (string, error) {
+	v, err := randomHex(16)
 	if err != nil {
-		return Device{}, err
+		return "", err
 	}
-	return *dev, nil
+	return prefix + v, nil
 }
 
 type EnrollMeta struct {
-	Name         string
 	TokenHash    string
 	Hostname     string
 	OS           string
@@ -334,7 +365,98 @@ type EnrollMeta struct {
 	Arch         string
 	AgentVersion string
 	LastIP       string
-	Now          int64
+}
+
+// CreateDevice adds a machine in the "pending" state before its agent has
+// enrolled. The caller supplies the hash of the machine's own enrollment key.
+func (s *Store) CreateDevice(ctx context.Context, name, enrollKeyHash string, now int64) (*Device, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var existing string
+	err = tx.QueryRowContext(ctx, `SELECT id FROM devices WHERE name = ? COLLATE NOCASE`, name).Scan(&existing)
+	if err == nil {
+		return nil, ErrNameTaken
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	id, err := newDeviceID()
+	if err != nil {
+		return nil, err
+	}
+	tokenHash, err := placeholderTokenHash("pending:")
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO devices (id, name, token_hash, enroll_key_hash, created_at) VALUES (?, ?, ?, ?, ?)`,
+		id, name, tokenHash, enrollKeyHash, now); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			return nil, ErrNameTaken
+		}
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetDevice(ctx, id)
+}
+
+// GetDeviceByEnrollKeyHash finds the single machine that owns an enrollment
+// key. Enrollment keys are scoped to one device and can never enroll another.
+func (s *Store) GetDeviceByEnrollKeyHash(ctx context.Context, hash string) (*Device, error) {
+	if hash == "" {
+		return nil, ErrNotFound
+	}
+	d, err := scanDevice(s.db.QueryRowContext(ctx, `SELECT `+deviceColumns+` FROM devices WHERE enroll_key_hash = ?`, hash))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &d, nil
+}
+
+// BindDevice records an agent's first contact (or re-enrollment with the same
+// machine key): it issues a fresh device token and stores host metadata.
+func (s *Store) BindDevice(ctx context.Context, id string, meta EnrollMeta) (*Device, error) {
+	// Enrollment keys are single-use: clear the key hash in the same statement
+	// that installs the device token, so a key can never be replayed.
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE devices SET token_hash = ?, enroll_key_hash = NULL, hostname = ?, os = ?, kernel = ?, arch = ?, agent_version = ?, last_ip = ?
+		WHERE id = ? AND enroll_key_hash IS NOT NULL`,
+		meta.TokenHash, meta.Hostname, meta.OS, meta.Kernel, meta.Arch, meta.AgentVersion, meta.LastIP, id)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrNotFound
+	}
+	return s.GetDevice(ctx, id)
+}
+
+// RotateEnrollKey issues a new key for one machine and revokes its current
+// device token, so the machine returns to "pending" until its agent is
+// reinstalled with the new install command.
+func (s *Store) RotateEnrollKey(ctx context.Context, id, enrollKeyHash string) (*Device, error) {
+	revoked, err := placeholderTokenHash("revoked:")
+	if err != nil {
+		return nil, err
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE devices SET enroll_key_hash = ?, token_hash = ?, last_seen = NULL, last_ip = ''
+		WHERE id = ?`, enrollKeyHash, revoked, id)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrNotFound
+	}
+	return s.GetDevice(ctx, id)
 }
 
 type scanner interface {
@@ -512,6 +634,42 @@ func (s *Store) GetLatestReport(ctx context.Context, deviceID string) (*Report, 
 	return &r, nil
 }
 
+func (s *Store) CreateSession(ctx context.Context, tokenHash, passwordFP string, now, expiresAt int64) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO sessions (token_hash, password_fp, created_at, expires_at) VALUES (?, ?, ?, ?)`,
+		tokenHash, passwordFP, now, expiresAt)
+	return err
+}
+
+// SessionValid reports whether a session token is still active for the
+// current admin password. Expired sessions and sessions created under a
+// different password are rejected (and removed).
+func (s *Store) SessionValid(ctx context.Context, tokenHash, passwordFP string, now int64) (bool, error) {
+	var fp string
+	var expiresAt int64
+	err := s.db.QueryRowContext(ctx, `SELECT password_fp, expires_at FROM sessions WHERE token_hash = ?`, tokenHash).Scan(&fp, &expiresAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if expiresAt <= now || subtle.ConstantTimeCompare([]byte(fp), []byte(passwordFP)) != 1 {
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash = ?`, tokenHash)
+		return false, nil
+	}
+	return true, nil
+}
+
+func (s *Store) DeleteSession(ctx context.Context, tokenHash string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash = ?`, tokenHash)
+	return err
+}
+
+func (s *Store) DeleteExpiredSessions(ctx context.Context, now int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at <= ?`, now)
+	return err
+}
+
 func (s *Store) PruneReports(ctx context.Context, olderThan int64) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM reports WHERE ts < ?`, olderThan)
 	if err != nil {
@@ -539,6 +697,12 @@ func (s *Store) cleanupLoop(ctx context.Context, logger *slog.Logger) {
 		}
 		if n > 0 {
 			logger.Info("retention: pruned old reports", "rows", n, "older_than_days", settings.RetentionDays)
+			if _, err := s.db.ExecContext(ctx, `PRAGMA incremental_vacuum`); err != nil && ctx.Err() == nil {
+				logger.Warn("retention: incremental vacuum", "err", err)
+			}
+		}
+		if err := s.DeleteExpiredSessions(ctx, time.Now().Unix()); err != nil && ctx.Err() == nil {
+			logger.Warn("sessions: cleanup", "err", err)
 		}
 	}
 	run()

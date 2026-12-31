@@ -2,7 +2,11 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"math"
+	"sort"
+	"strconv"
+	"strings"
 )
 
 type SeriesPoint struct {
@@ -28,13 +32,127 @@ type Spark struct {
 	Disk []float64 `json:"disk"`
 }
 
-var seriesRanges = map[string]int64{
-	"15m": 15 * 60,
-	"1h":  60 * 60,
-	"6h":  6 * 60 * 60,
-	"24h": 24 * 60 * 60,
-	"7d":  7 * 24 * 60 * 60,
-	"30d": 30 * 24 * 60 * 60,
+const daySeconds int64 = 24 * 60 * 60
+
+// RangeOption is a preset chart window offered by the API. Only windows that
+// fit inside the hub's current retention setting are returned.
+type RangeOption struct {
+	Key     string `json:"key"`
+	Label   string `json:"label"`
+	Seconds int64  `json:"seconds"`
+}
+
+// Grid windows that are always available regardless of retention.
+var fixedRanges = []RangeOption{
+	{Key: "15m", Label: "15m", Seconds: 15 * 60},
+	{Key: "1h", Label: "1h", Seconds: 60 * 60},
+	{Key: "6h", Label: "6h", Seconds: 6 * 60 * 60},
+	{Key: "24h", Label: "24h", Seconds: daySeconds},
+}
+
+// Day-based presets that are added when retention covers them.
+var dayPresets = []int{7, 30, 90, 180, 365}
+
+// availableRanges builds the chart range buttons for a retention setting.
+// It always includes 15m, 1h, 6h and 24h, adds standard day presets up to the
+// retention window, and includes the full retention window itself when it is
+// longer than 30 days and not already a preset (for example "45d").
+func availableRanges(retentionDays int) []RangeOption {
+	if retentionDays < 1 {
+		retentionDays = 1
+	}
+	maxSpan := int64(retentionDays) * daySeconds
+	out := make([]RangeOption, 0, len(fixedRanges)+len(dayPresets)+1)
+	for _, r := range fixedRanges {
+		if r.Seconds <= maxSpan {
+			out = append(out, r)
+		}
+	}
+	hasFullWindow := false
+	for _, days := range dayPresets {
+		span := int64(days) * daySeconds
+		if span > maxSpan {
+			break
+		}
+		// Avoid duplicating a grid window such as 24h when retention is one day.
+		if days == 1 {
+			continue
+		}
+		out = append(out, RangeOption{Key: fmt.Sprintf("%dd", days), Label: fmt.Sprintf("%dd", days), Seconds: span})
+		if span == maxSpan {
+			hasFullWindow = true
+		}
+	}
+	if retentionDays > 30 && !hasFullWindow {
+		out = append(out, RangeOption{
+			Key:     fmt.Sprintf("%dd", retentionDays),
+			Label:   fmt.Sprintf("%dd", retentionDays),
+			Seconds: maxSpan,
+		})
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Seconds < out[j].Seconds })
+	return out
+}
+
+// parseRangeKey accepts 15m, 1h, 6h, 24h and canonical day ranges such as 7d,
+// 45d or 365d. Other values (for example "2h") are rejected.
+func parseRangeKey(key string) (int64, bool) {
+	for _, r := range fixedRanges {
+		if r.Key == key {
+			return r.Seconds, true
+		}
+	}
+	if !strings.HasSuffix(key, "d") {
+		return 0, false
+	}
+	days, err := strconv.Atoi(strings.TrimSuffix(key, "d"))
+	if err != nil || days < 1 || days > 365 {
+		return 0, false
+	}
+	if key != fmt.Sprintf("%dd", days) { // reject leading zeros or a plus sign
+		return 0, false
+	}
+	return int64(days) * daySeconds, true
+}
+
+// resolveRange turns a requested preset key into a window ending at now. A
+// valid range longer than the retention window is clamped to the full
+// retention window, so stale bookmarks or an older UI still work.
+func resolveRange(key string, retentionDays int, now int64) (label string, since, until int64, ok bool) {
+	span, valid := parseRangeKey(key)
+	if !valid {
+		return "", 0, 0, false
+	}
+	if retentionDays < 1 {
+		retentionDays = 1
+	}
+	if maxSpan := int64(retentionDays) * daySeconds; span > maxSpan {
+		span = maxSpan
+		return fmt.Sprintf("%dd", retentionDays), now - span, now, true
+	}
+	return key, now - span, now, true
+}
+
+// resolveCustomRange validates and clamps a drag-selected window [from, to].
+// Windows cannot extend past now or before the retention boundary.
+func resolveCustomRange(from, to int64, retentionDays int, now int64) (int64, int64, bool) {
+	if retentionDays < 1 {
+		retentionDays = 1
+	}
+	earliest := now - int64(retentionDays)*daySeconds
+	if earliest < 0 {
+		earliest = 0
+	}
+	if to > now {
+		to = now
+	}
+	if from < earliest {
+		from = earliest
+	}
+	if from >= to {
+		return 0, 0, false
+	}
+	return from, to, true
 }
 
 // niceSteps are chart bucket sizes in seconds. Pick the smallest one that

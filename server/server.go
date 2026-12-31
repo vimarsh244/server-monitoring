@@ -1,9 +1,12 @@
 package main
 
 import (
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -28,14 +31,15 @@ var agentBinaries = map[string]bool{
 }
 
 type Server struct {
-	cfg     Config
-	store   *Store
-	auth    *Auth
-	logger  *slog.Logger
-	now     func() time.Time
-	webFS   fs.FS
-	agentFS fs.FS
-	mux     *http.ServeMux
+	cfg           Config
+	store         *Store
+	auth          *Auth
+	logger        *slog.Logger
+	now           func() time.Time
+	webFS         fs.FS
+	agentFS       fs.FS
+	mux           *http.ServeMux
+	reportLimiter *reportLimiter
 }
 
 func newServer(cfg Config, store *Store, logger *slog.Logger) *Server {
@@ -48,20 +52,21 @@ func newServer(cfg Config, store *Store, logger *slog.Logger) *Server {
 		panic(err)
 	}
 	s := &Server{
-		cfg:     cfg,
-		store:   store,
-		auth:    newAuth(cfg.AdminPassword, cfg.SessionSecret, cfg.CookieSecure),
-		logger:  logger,
-		now:     time.Now,
-		webFS:   webFS,
-		agentFS: agentFS,
+		cfg:           cfg,
+		store:         store,
+		auth:          newAuth(cfg.AdminPassword, cfg.CookieSecure, cfg.TrustProxy),
+		logger:        logger,
+		now:           time.Now,
+		webFS:         webFS,
+		agentFS:       agentFS,
+		reportLimiter: newReportLimiter(),
 	}
 	s.routes()
 	return s
 }
 
 func (s *Server) Handler() http.Handler {
-	return securityHeaders(recoverJSON(s.logger, s.mux))
+	return s.securityHeaders(recoverJSON(s.logger, s.mux))
 }
 
 func (s *Server) routes() {
@@ -74,6 +79,8 @@ func (s *Server) routes() {
 	mux.HandleFunc("GET /api/auth/me", s.authed(s.handleMe))
 
 	mux.HandleFunc("GET /api/overview", s.authed(s.handleOverview))
+	mux.HandleFunc("POST /api/devices", s.authed(s.handleDeviceCreate))
+	mux.HandleFunc("POST /api/devices/{id}/install-key", s.authed(s.handleDeviceInstallKey))
 	mux.HandleFunc("GET /api/devices/{id}", s.authed(s.handleDeviceGet))
 	mux.HandleFunc("PATCH /api/devices/{id}", s.authed(s.handleDevicePatch))
 	mux.HandleFunc("DELETE /api/devices/{id}", s.authed(s.handleDeviceDelete))
@@ -90,7 +97,7 @@ func (s *Server) routes() {
 	s.mux = mux
 }
 
-func securityHeaders(next http.Handler) http.Handler {
+func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
@@ -98,6 +105,9 @@ func securityHeaders(next http.Handler) http.Handler {
 		h.Set("Referrer-Policy", "same-origin")
 		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 		h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+		if s.auth.RequestIsHTTPS(r) {
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -114,11 +124,38 @@ func recoverJSON(logger *slog.Logger, next http.Handler) http.Handler {
 	})
 }
 
+// sessionValid checks the opaque session token against the sessions table.
+// Sessions are server-side revocable, expire automatically, and are bound to
+// the current admin password via its fingerprint.
+func (s *Server) sessionValid(r *http.Request) (bool, error) {
+	c, err := r.Cookie(sessionCookieName)
+	if err != nil || c.Value == "" {
+		return false, nil
+	}
+	return s.store.SessionValid(r.Context(), hashToken(c.Value), s.auth.PasswordFingerprint(), s.now().Unix())
+}
+
 func (s *Server) authed(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.auth.Authenticated(r, s.now()) {
+		ok, err := s.sessionValid(r)
+		if err != nil {
+			s.logger.Error("session check", "err", err)
+			writeError(w, http.StatusInternalServerError, "Could not verify session.")
+			return
+		}
+		if !ok {
 			writeError(w, http.StatusUnauthorized, "Not signed in.")
 			return
+		}
+		// Cookie-authenticated state changes must come from this origin.
+		// GET/HEAD/OPTIONS are read-only and exempt.
+		switch r.Method {
+		case http.MethodGet, http.MethodHead, http.MethodOptions:
+		default:
+			if !sameOriginRequest(r) {
+				writeError(w, http.StatusForbidden, "Cross-origin request rejected.")
+				return
+			}
 		}
 		next(w, r)
 	}
@@ -137,7 +174,8 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 
 func readJSON(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
 	ct := r.Header.Get("Content-Type")
-	if ct != "" && !strings.HasPrefix(strings.ToLower(ct), "application/json") {
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil || !strings.EqualFold(mediaType, "application/json") {
 		return errors.New("Content-Type must be application/json")
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
@@ -237,13 +275,25 @@ func (s *Server) handleInstallScript(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAgentDownload(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if !agentBinaries[name] {
+	wantChecksum := strings.HasSuffix(name, ".sha256")
+	base := strings.TrimSuffix(name, ".sha256")
+	if !agentBinaries[base] {
 		http.NotFound(w, r)
 		return
 	}
-	data, err := fs.ReadFile(s.agentFS, name)
+	data, err := fs.ReadFile(s.agentFS, base)
 	if err != nil || len(data) == 0 {
 		http.Error(w, "This build of the hub does not include agent binaries. Build it with the provided Dockerfile or Makefile.", http.StatusNotFound)
+		return
+	}
+	if wantChecksum {
+		sum := sha256.Sum256(data)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = fmt.Fprintf(w, "%s  %s\n", hex.EncodeToString(sum[:]), base)
+		}
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")

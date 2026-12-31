@@ -1,27 +1,30 @@
 # Vitals
 
-**A quiet pulse on every machine.** A small, self-hosted monitoring system for a handful of Linux VMs, servers and Android phones. One tiny Go agent reports CPU, memory, disk, load and top processes to one Go hub with a SQLite database and a dashboard you will actually enjoy opening.
+**Lightweight monitoring for your own machines.** A small, self-hosted system for a handful of Linux VMs, servers and Android phones. One tiny Go agent reports CPU, memory, disk, load and top processes to one Go hub with SQLite and a quiet, conventional dashboard.
 
-No DNS tricks. No Prometheus stack. No external services, CDNs, trackers or fonts.
+No Prometheus stack, no external services, CDNs, trackers or fonts.
 
-![Vitals fleet overview](docs/screenshots/overview.png)
+![Vitals overview](docs/screenshots/overview.png)
 
 ## What is included
 
 - **Fleet overview** — who is online, offline or waiting for its first report; current CPU, memory, disk and load; a 60-minute CPU sparkline per machine.
-- **Machine detail** — live metric cards, an interactive CPU / memory / disk chart for 15m, 1h, 6h, 24h, 7d and 30d, top 5 processes by CPU and by memory, and machine facts.
-- **Server-controlled schedule** — change the check-in interval in Settings; every agent receives the new interval in its next report response and reschedules itself. No SSH, no restarts. A machine can also have its own interval override.
-- **Admin login** — password comes from the `ADMIN_PASSWORD` environment variable; sessions are signed, `HttpOnly`, `SameSite=Lax` cookies. Rotating the password signs every browser out.
+- **Machine detail** — metric cards, an interactive CPU / memory / disk chart, top 5 processes by CPU and memory, and machine facts.
+- **Time ranges that follow retention** — 15m, 1h, 6h, 24h, 7d and 30d by default. Raise history retention above 30 days and longer ranges (90d, 180d, 365d, or the whole retention window) appear automatically.
+- **Drag-to-zoom charts** — drag across any part of a chart to zoom into that exact window. Drag again to zoom further, double-click or press **Reset zoom** to return to the previous preset. Custom windows are clamped to your retention window.
+- **Per-machine, single-use enrollment keys** — no shared agent key. When you add a machine in the dashboard, the hub generates a random 256-bit key just for that machine. It is shown once, stored only as a SHA-256 hash, works once for enrollment, and can never enroll another machine.
+- **Server-controlled schedule** — change the check-in interval in Settings; each agent receives it in its next report response and reschedules itself. A machine can also have its own interval override.
+- **Admin login** — password comes from `ADMIN_PASSWORD`. Sessions are opaque random tokens stored hashed in SQLite, so logout and password changes revoke them on the server, not just in your browser.
 - **SQLite hub** — WAL mode, downsampled chart queries, automatic history pruning. About 50 MB for four machines reporting every 30 seconds for 30 days.
-- **Hub-hosted agent installs** — the hub embeds agents for Linux x86_64, ARM64 and ARMv7 and serves `/install.sh`. Adding a machine is one `curl` command; no GitHub release pipeline is needed.
-- **Docker + Coolify ready** — multi-stage `Dockerfile`, non-root runtime, health check, `/data` volume, documented Coolify steps.
-- **Tiny footprint** — static Go binaries; the agent sleeps between reports and reads `/proc` for a few milliseconds at collection time.
+- **Runs unprivileged** — hub and agent both run without root. The Docker image runs as UID/GID `10001`; the systemd installer creates an unprivileged `vitals` user for the agent. Root is only needed for the optional system-wide installation steps on a systemd server, never to run the software itself.
+- **Docker + Coolify ready** — multi-stage `Dockerfile`, non-root runtime, health check, `/data` volume, no host port published in `docker-compose.yml` (so it cannot collide with something already using port 8080 on your server).
+- **Hub-hosted installs** — the hub embeds agents for Linux x86_64, ARM64 and ARMv7, serves `/install.sh`, and publishes SHA-256 checksums.
 
-**Deliberately deferred:** alert connectors (Discord, email, ntfy, Telegram). The dashboard shows offline machines, but nothing notifies you yet. The API and storage are ready for a notifier to be added next.
+**Deliberately deferred:** alert connectors (Discord, email, ntfy, Telegram). The dashboard shows offline machines, but nothing notifies you yet.
 
 ## Screenshots
 
-| Sign in | Add a machine |
+| Sign in | Add a machine (unique key shown once) |
 | --- | --- |
 | ![Login screen](docs/screenshots/login.png) | ![Add machine dialog](docs/screenshots/add-machine.png) |
 
@@ -29,15 +32,13 @@ No DNS tricks. No Prometheus stack. No external services, CDNs, trackers or font
 | --- | --- |
 | ![Machine detail](docs/screenshots/device.png) | ![Chart tooltip](docs/screenshots/device-hover.png) |
 
-| Offline machine (last known values) | Settings |
+| Drag a section to zoom | Offline machine (last known values) |
 | --- | --- |
-| ![Offline machine detail](docs/screenshots/offline-device.png) | ![Hub settings](docs/screenshots/settings.png) |
+| ![Zoomed chart](docs/screenshots/device-zoom.png) | ![Offline machine detail](docs/screenshots/offline-device.png) |
 
-<p>
-  <img src="docs/screenshots/mobile-overview.png" alt="Vitals on a phone" width="300" align="top">
-  &nbsp;&nbsp;
-  <img src="docs/screenshots/mobile-login.png" alt="Vitals login on a phone" width="300" align="top">
-</p>
+| Settings | Mobile |
+| --- | --- |
+| ![Hub settings](docs/screenshots/settings.png) | <img src="docs/screenshots/mobile-overview.png" alt="Vitals on a phone" width="230"> |
 
 The screenshots use the demo fleet generated by [`scripts/seed_demo.py`](scripts/seed_demo.py) (four machines, 30 days of history, one Pi offline for 47 minutes).
 
@@ -53,46 +54,77 @@ The screenshots use the demo fleet generated by [`scripts/seed_demo.py`](scripts
                                                                           dashboard + JSON API
 ```
 
-1. **Enroll once.** On first start the agent sends the shared `AGENT_KEY` plus its hostname/OS details to `POST /api/agent/enroll`. The hub creates the machine and returns a random 32-byte **device token**.
-2. **Report with the device token.** The agent stores the token in a `0600` state file (`/var/lib/vitals/agent.json` for systemd installs) and uses it for every report. The hub stores only the token's SHA-256 hash and timestamps every report with its own clock.
-3. **The hub sets the schedule.** Every successful report response includes `interval_seconds` (and `config_version`). The agent sleeps for exactly that long before collecting again. If the interval changed, it takes effect immediately after that response.
-4. **Offline is computed on read.** A machine is offline when `now - last_seen > interval × offline_after_misses` using its effective interval. No background watchdog is needed.
-5. **History stays small.** Only the latest process list is stored (separately from the history table), so each historical row is about 100 bytes. Reports older than the retention window are pruned at startup and every 10 minutes.
-6. **Chart queries are bucketed in SQL.** Each range picks a bucket size that keeps the response under ~180 points, so the browser never receives 86,000 raw rows.
+1. **Add the machine in the dashboard.** You enter a name; the hub creates a pending machine and a random one-time **enrollment key** (`vtl_…`) that belongs only to that machine. The key is returned once, shown in the dialog, and only its SHA-256 hash is stored.
+2. **Install the agent.** The install command does not contain the key. The installer downloads the agent over HTTPS, checks its SHA-256 against the hub's manifest, and asks for the key on the terminal with echo disabled. The key never lands in shell history or process arguments.
+3. **Enroll once.** The agent sends `POST /api/agent/enroll` with its key. The hub looks up the machine by the key's hash, consumes the key (single-use), issues a random 32-byte **device token**, and stores only that token's SHA-256 hash. The token lives in a `0600` state file on the machine.
+4. **Report with the device token.** Every report is timestamped by the hub. Each response includes `interval_seconds` and `config_version`; the agent sleeps for exactly that long, so interval changes apply at the next check-in with no restart.
+5. **Offline is computed on read.** A machine is offline when `now - last_seen > effective_interval × offline_after_misses`.
+6. **History stays small.** Only the newest process list is stored outside the history table. Reports older than the retention window are pruned at startup and every 10 minutes, and the chart API buckets queries so the browser never receives tens of thousands of raw points.
+
+If a key is lost, the install fails after the key was consumed, or you want to reinstall/move a machine: use **Generate new install command** on the machine page. That creates a new single-use key, revokes the old agent token, and returns the machine to the waiting state until the agent is reinstalled.
+
+### Enrollment keys vs. device tokens
+
+| | Enrollment key | Device token |
+| --- | --- | --- |
+| Scope | One machine | One machine |
+| Format | `vtl_` + 32 random bytes (base64url) | 32 random bytes (base64url) |
+| Stored on hub | SHA-256 hash only | SHA-256 hash only |
+| Stored on machine | `agent.conf` (single-use; dead after enrollment) | state file, mode `0600` |
+| Used for | `POST /api/agent/enroll` once | `POST /api/agent/report` every check-in |
+| Revoked by | Generating a new install command | Removing or re-keying the machine |
+
+The hub has **no shared `AGENT_KEY`**. Creating machines and generating install keys require an authenticated admin session.
 
 ### Why this is light
 
 | | Measured on the development machine |
 | --- | --- |
-| Agent binary | 4.9 MB static Go binary (Linux amd64) |
-| Agent memory | ~10 MB RSS while idling between reports |
-| Agent work per report | ~8 ms for one full `/proc` collection, benchmarked over 30 runs (≈0.03% of one core at a 30 s interval) |
+| Agent binary | 4.9 MB static Go binary for Linux amd64 (4.5 MB arm64, 4.9 MB armv7) — the agent ships its own minimal HTTP/1.1 + TLS, JSON, logger and flag parser instead of `net/http` |
+| Agent memory | ~10 MB RSS over HTTP, ~11 MB over HTTPS, while idling between reports |
+| Memory per collection | ~470 B/op and 9 allocs/op (down from ~1 MB and 3,600 allocs) |
+| Agent work per report | ~3 ms for one full `/proc` collection, benchmarked on a host with ~300 processes (≈0.01% of one core at a 30 s interval) |
 | Report payload | about 1 KB of JSON every interval |
 | Hub binary | ~26 MB (includes modernc SQLite and all three embedded agent binaries) |
 | Hub memory | ~15 MB RSS with four seeded machines and 345,000 history rows |
 | SQLite size | 49 MiB for four machines at 30 s resolution for 30 days |
 
-Your numbers depend on core count and process count. You can reproduce the collection benchmark with `go test -run '^$' -bench BenchmarkCollectorCollect -benchtime=30x -benchmem ./agent`.
+Your numbers depend on core count and process count. Run the agent benchmarks with `go test -run '^$' -bench . -benchmem ./agent`.
+
+## Do I need root?
+
+**No — not to run Vitals.** Neither the hub nor the agent needs root.
+
+| Scenario | Root needed? | Notes |
+| --- | --- | --- |
+| Hub binary directly | No | Run as any user. It binds port `8080` (unprivileged), needs a writable folder for the SQLite file, and reads only env vars. |
+| Hub in Docker / Coolify | No (inside the container) | The image runs as UID/GID `10001` from the start; there is no root entrypoint step. Docker/Coolify itself is managed by the platform. Named volumes inherit ownership; a host bind mount at `/data` must be owned by `10001:10001`. |
+| Agent as a normal user (Termux or manual install) | No | Reads world-readable `/proc` files, writes its state under `~/.local/state/vitals/` (`0600`), and makes outbound HTTPS requests. |
+| Linux server installer with `sudo` (optional) | Only for the installation step | It writes `/usr/local/bin`, `/etc/vitals`, a systemd unit, and creates a `vitals` system user. The agent service itself runs as that unprivileged user, not as root. |
+| Binding port 80/443 on the hub directly | Yes / capability | Not needed: keep the hub on `8080` behind Coolify/Traefik or another reverse proxy. |
+
+Without root, everything works the same except: if your kernel mounts `/proc` with `hidepid=2`, the agent only sees its own processes in the top-process lists; and Android/Termux restricts parts of `/proc` (those metrics report `0` while memory, disk and readable process data still arrive). On Android the agent may show CPU as `0%` if `/proc/stat` is blocked by SELinux.
 
 ## Try it locally with Docker Compose
 
 ```bash
 cp .env.example .env
-# Edit .env: set ADMIN_PASSWORD (at least 8 characters) and AGENT_KEY (at least 16).
-# Handy generators: openssl rand -hex 24  /  openssl rand -hex 32
-docker compose up -d --build
+# Edit .env: set ADMIN_PASSWORD (at least 12 characters, e.g. openssl rand -base64 24)
+docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build
 ```
 
 Open <http://localhost:8080> and sign in with `ADMIN_PASSWORD`.
 
-Or without Compose:
+- `docker-compose.yml` publishes **no host port**; it is safe for Coolify or any reverse proxy on a Docker network.
+- `docker-compose.local.yml` adds a loopback-only port (`127.0.0.1:${VITALS_PORT:-8080}:8080`). If 8080 is already taken on your machine, set `VITALS_PORT=8081` in `.env`.
+- The compose file runs the container read-only, drops all capabilities, enables `no-new-privileges`, and keeps data in the `vitals-data` named volume.
+
+Or with plain Docker:
 
 ```bash
 docker build -t vitals .
-docker run -d --name vitals -p 8080:8080 -v vitals-data:/data \
-  -e ADMIN_PASSWORD='choose-a-long-password' \
-  -e AGENT_KEY="$(openssl rand -hex 24)" \
-  -e SESSION_SECRET="$(openssl rand -hex 32)" \
+docker run -d --name vitals -p 127.0.0.1:8080:8080 -v vitals-data:/data \
+  -e ADMIN_PASSWORD="$(openssl rand -base64 24)" \
   vitals
 ```
 
@@ -100,79 +132,102 @@ docker run -d --name vitals -p 8080:8080 -v vitals-data:/data \
 
 ## Deploy on Coolify
 
-Vitals is a single container with one persistent directory.
+Vitals is a single container with one persistent directory. **Use the Dockerfile build pack** — it is the path this repository is designed around.
 
-1. **Push this repository to GitHub.** The `Dockerfile` at the repository root is the only build file needed.
-2. In Coolify, create a project and choose **Add Resource → Private Repository** (or Public Repository) and select the repository.
-3. Set **Build Pack** to `Dockerfile` and **Ports Exposes** to `8080`.
+1. **Push this repository to GitHub.**
+2. In Coolify create a project and choose **Add Resource → Private Repository** (or Public) and select the repository.
+3. Set **Build Pack** to `Dockerfile` (not Docker Compose) and **Ports Exposes** to `8080`.
+
+   > **Why your deploy failed with `Bind for 0.0.0.0:8080 failed: port is already allocated`:** the earlier `docker-compose.yml` published host port `8080`, and something else on the Coolify server already uses it (or Coolify was running in Docker Compose mode). The Dockerfile build pack does **not** publish a host port — Coolify's Traefik reaches the container's port `8080` over the internal Docker network. If your resource was created as Docker Compose, either switch its Build Pack to Dockerfile (or create a new resource as Dockerfile), or pull the latest `docker-compose.yml` (which no longer publishes a host port) and configure a domain on the resource.
 4. Add these **environment variables**:
 
    | Variable | Required | Value |
    | --- | --- | --- |
-   | `ADMIN_PASSWORD` | yes | Dashboard password, at least 8 characters. |
-   | `AGENT_KEY` | yes | Enrollment secret, at least 16 characters. Use `openssl rand -hex 24`. |
-   | `SESSION_SECRET` | recommended | At least 16 characters, e.g. `openssl rand -hex 32`. If omitted, a key is derived from the admin password. |
-   | `COOKIE_SECURE` | no | `auto` (default). Keep it — Coolify's proxy sets `X-Forwarded-Proto: https`, so the login cookie gets the `Secure` flag automatically. |
+   | `ADMIN_PASSWORD` | yes | Dashboard password, at least 12 characters. Placeholder values like `change-me…` are rejected. |
+   | `COOKIE_SECURE` | no | `auto` (default). Keep it: Coolify's proxy sets `X-Forwarded-Proto: https`, so the login cookie gets `Secure` and HSTS is sent. |
+   | `TRUST_PROXY` | no | `auto` (default). Trusts `X-Forwarded-*` only from loopback/private peers (Traefik/Coolify on the Docker network), which also makes login throttling key on the real client IP. |
 
-   Do not set `PORT` or `VITALS_DB` unless you have a reason: they default to `8080` and `/data/vitals.db` inside the image.
-5. Add **Persistent Storage**: mount a volume (or host path) at `/data`. Without it, the SQLite database disappears when the container is recreated.
-6. Set your **Domain** (for example `https://vitals.example.com`) and enable HTTPS. Coolify's Traefik handles certificates.
-7. Set the **Health Check** path to `/healthz` (the image also has a `HEALTHCHECK` that calls it on `$PORT`).
+   Older versions also asked for `AGENT_KEY` and `SESSION_SECRET`; **both are no longer used** and can be removed. Do not set `PORT` or `VITALS_DB` unless you have a reason — they default to `8080` and `/data/vitals.db`.
+5. Add **Persistent Storage** mounted at `/data`. A named Docker volume inherits ownership for UID `10001` automatically. If you use a host bind mount instead, make it writable by the container user: `sudo chown -R 10001:10001 /path/on/host`.
+6. Set your **Domain** (for example `https://vitals.example.com`) and enable HTTPS. Traefik handles certificates. The hub sends HSTS whenever it sees an HTTPS request (direct TLS or trusted proxy header).
+7. Set the **Health Check** path to `/healthz` (the image also has a `HEALTHCHECK` on `$PORT`).
 8. **Deploy**, open your domain and sign in with `ADMIN_PASSWORD`.
-9. Click **Add machine** in the dashboard. Paste `AGENT_KEY` into the dialog to fill in the install command (it stays in your browser), then run the displayed command on the machine. The agent talks outbound to your domain; **no extra ports need to be opened** on the hub — no port 53, no agent listener, nothing.
+9. Click **Add machine**, enter a name, choose Linux or Termux, copy the key and run the generated command on the machine. The agent only makes outbound requests; **no extra ports need to be open** on the hub.
 
 Notes for Coolify:
 
-- The container starts as root only long enough for `docker-entrypoint.sh` to make `/data` writable, then drops to the unprivileged `vitals` user (UID 10001).
-- Changing environment variables requires a redeploy/restart in Coolify. Changing `ADMIN_PASSWORD` invalidates all existing dashboard sessions.
-- To back up SQLite safely while running: `sqlite3 /data/vitals.db ".backup '/data/backup.db'"` (then copy `backup.db`), or stop the container and copy the `/data` volume.
+- The container runs as UID/GID `10001` from the start and is compatible with read-only root filesystems; SQLite writes only to `/data`.
+- Changing environment variables requires a redeploy/restart. Changing `ADMIN_PASSWORD` invalidates every existing session (sessions are bound to a password fingerprint and removed).
+- **Backups:** the image includes the `sqlite3` CLI. From the Coolify terminal or `docker exec`:
+  ```bash
+  sqlite3 /data/vitals.db ".backup '/data/backup.db'"
+  # then copy /data/backup.db out with docker cp / Coolify's file browser
+  ```
+  Alternatively stop the container and copy the `/data` volume.
+- If a deploy still reports port 8080 in use, check what holds it on the host: `sudo ss -ltnp '( sport = :8080 )'` or `sudo docker ps --format '{{.Names}}\t{{.Ports}}' | grep 8080`. With the Dockerfile build pack and no published host port, that conflict cannot occur.
 
 ## Add machines
 
-### Linux server (root + systemd)
+The recommended flow is entirely in the dashboard:
 
-The dialog builds this command for you:
+1. **Add machine** → enter a name → pick **Linux server** or **Android · Termux** → **Create install command**.
+2. Copy the machine's **enrollment key** (shown once) and the **install command** (which contains no key).
+3. Run the command on the machine and paste the key when the installer prompts.
+4. The machine appears as **Waiting** immediately, then turns **Online** after its first report (usually a second or two).
+
+If you close the dialog before installing, or need to reinstall/re-key a machine, open the machine page and click **Generate install command** (also available as **Generate new install command** in the Edit dialog). That replaces the key, revokes the current agent token, and returns the machine to Waiting.
+
+### Linux server (root + systemd, optional)
 
 ```bash
-curl -fsSL https://vitals.example.com/install.sh | sudo env \
-  VITALS_KEY='<AGENT_KEY>' VITALS_NAME='my-server' sh -s -- https://vitals.example.com
+curl -fsSL https://vitals.example.com/install.sh | sudo sh -s -- https://vitals.example.com
+# → Enrollment key for this machine:  (paste the key from the dashboard; input is hidden)
 ```
 
 The installer:
 
+- accepts `https://` hubs; plain `http://` is only allowed for a loopback test hub (or with an explicit `VITALS_ALLOW_INSECURE=1` warning);
 - detects x86_64 (`amd64`), aarch64 (`arm64`) or armv7 (`armv7`);
-- downloads the matching agent from **your hub** at `/agent/vitals-agent-linux-<arch>`;
-- installs `/usr/local/bin/vitals-agent`;
-- writes `/etc/vitals/agent.conf` with mode `600`;
-- creates and starts `vitals-agent.service` (systemd, `Restart=always`, `RestartSec=10`, `StateDirectory=vitals`, `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, `NoNewPrivileges=true`);
-- keeps credentials in `/var/lib/vitals/agent.json` (mode `600`).
+- downloads the matching agent from your hub and verifies it against the hub's SHA-256 manifest;
+- installs `/usr/local/bin/vitals-agent` (root-owned, `0755`);
+- creates an unprivileged system user/group **`vitals`** (no login shell, no home) and runs the agent as that user — **the service does not run as root**;
+- writes `/etc/vitals/agent.conf` (`root:vitals`, mode `0640`) containing the hub URL, the single-use enrollment key, and the state path;
+- clears any old state file, so re-running with a fresh key re-enrolls cleanly;
+- creates and starts `vitals-agent.service` with `Restart=always`, `RestartSec=10`, `RestartPreventExitStatus=3`, `StateDirectory=vitals`, `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, `PrivateDevices=true`, empty capability sets, `NoNewPrivileges=true` and other systemd hardening;
+- keeps the issued device token in `/var/lib/vitals/agent.json` (owned by `vitals`, mode `0600`).
 
-Useful commands on a machine:
+For non-interactive automation, pass the one-time key in the environment (visible to local processes/shell history, so prefer the prompt):
 
 ```bash
-journalctl -u vitals-agent -f        # logs
-sudo systemctl restart vitals-agent
+curl -fsSL https://vitals.example.com/install.sh | \
+  sudo env VITALS_KEY='<one-time key>' sh -s -- https://vitals.example.com
+```
+
+Useful commands:
+
+```bash
+journalctl -u vitals-agent -f
 sudo systemctl status vitals-agent
 ```
 
-Re-running the install command updates the agent binary, config and unit file while keeping the existing enrollment (the state file is untouched).
+Re-running the install command replaces the binary/config/unit and restarts the service. Because enrollment keys are single-use, generate a new install command in the dashboard first; the installer removes the old state file and enrolls with the new key.
 
 ### Android phone with Termux
 
-Use Termux from F-Droid or GitHub (the Play Store build is outdated). Then:
+Use Termux from F-Droid or GitHub (the Play Store build is outdated):
 
 ```bash
 pkg update && pkg install curl
-curl -fsSL https://vitals.example.com/install.sh | env \
-  VITALS_KEY='<AGENT_KEY>' VITALS_NAME='pixel-8' sh -s -- https://vitals.example.com
+curl -fsSL https://vitals.example.com/install.sh | sh -s -- https://vitals.example.com
+# → Enrollment key for this machine:  (paste the key from the dashboard; input is hidden)
 ```
 
-Without root the installer switches to a per-user layout:
+Without root the installer uses a per-user layout:
 
 - binary: `~/.local/bin/vitals-agent`
 - config: `~/.config/vitals/agent.conf` (mode `600`)
 - state: `~/.local/state/vitals/agent.json` (mode `600`)
-- it prints the exact command to run in the foreground.
+- it clears any old state and prints the exact command to run in the foreground.
 
 To keep it running in the background with `termux-services`:
 
@@ -188,60 +243,55 @@ sv-enable vitals
 sv up vitals
 ```
 
-Alternatively run it inside `tmux` or `screen`. For reliable 24/7 reporting:
+(If you installed with custom `XDG_CONFIG_HOME`/`XDG_STATE_HOME`, use the paths printed by the installer in that run file.)
 
-- disable Android battery optimisation for Termux (Settings → Apps → Termux → Battery → Unrestricted);
-- run `termux-wake-lock` (or enable Termux's wake lock notification);
-- expect some stats to be limited by Android: `/proc` visibility differs by vendor, CPU usage may be restricted, and process lists usually only include Termux's own processes. Memory and disk numbers are generally reliable. False offline alerts are possible if Android freezes Termux.
+For reliable 24/7 reporting, disable Android battery optimisation for Termux, run `termux-wake-lock`, and expect restrictions: on many Android versions `/proc/stat`, `/proc/uptime` and other processes' `/proc/<pid>/stat` are hidden by SELinux. The agent degrades gracefully — unreadable sources report `0`, while memory, disk and readable Termux processes still arrive. False offline periods are possible if Android freezes Termux.
 
-### Manual install (any Linux)
+### Manual install (rootless Linux)
 
 ```bash
-curl -fsSL https://vitals.example.com/agent/vitals-agent-linux-amd64 -o vitals-agent
-chmod +x vitals-agent
-sudo install -m 0755 vitals-agent /usr/local/bin/vitals-agent
+mkdir -p ~/.local/bin ~/.config/vitals
+curl -fsSL https://vitals.example.com/agent/vitals-agent-linux-amd64 -o ~/.local/bin/vitals-agent
+curl -fsSL https://vitals.example.com/agent/vitals-agent-linux-amd64.sha256   # compare with sha256sum
+sha256sum ~/.local/bin/vitals-agent
+chmod 700 ~/.local/bin/vitals-agent
 
-sudo /usr/local/bin/vitals-agent \
-  --url https://vitals.example.com \
-  --key '<AGENT_KEY>' \
-  --name my-server
+cat > ~/.config/vitals/agent.conf <<EOF
+VITALS_URL=https://vitals.example.com
+VITALS_KEY=<single-use key from the dashboard>
+EOF
+chmod 600 ~/.config/vitals/agent.conf
+
+~/.local/bin/vitals-agent --config ~/.config/vitals/agent.conf --name my-box
 ```
 
-The agent runs in the foreground (use systemd, runit, `tmux`, etc. to supervise it). As root its state defaults to `/var/lib/vitals/agent.json`; as a normal user it defaults to `~/.local/state/vitals/agent.json`.
+The config file must not be readable by other users (mode `600`, or `640` for a root-owned group-readable system config) — the agent refuses overly open config or state files. Avoid passing the key with `--key`; command-line arguments are visible in `ps`. The default state path for a normal user is `~/.local/state/vitals/agent.json`.
 
 Agent flags, environment variables and config-file keys:
 
 | Flag | Environment | Config file key | Meaning |
 | --- | --- | --- | --- |
-| `--url` | `VITALS_URL` | `VITALS_URL` | Hub base URL (`http://` or `https://`). |
-| `--key` | `VITALS_KEY` | `VITALS_KEY` | Enrollment key (`AGENT_KEY` on the hub). |
-| `--name` | `VITALS_NAME` | `VITALS_NAME` | Machine name on the dashboard. Defaults to the hostname. Max 48 characters. |
+| `--url` | `VITALS_URL` | `VITALS_URL` | Hub base URL. |
+| `--key` | `VITALS_KEY` | `VITALS_KEY` | Single-use enrollment key from the dashboard. |
+| `--name` | `VITALS_NAME` | `VITALS_NAME` | Local label (defaults to the hostname; the dashboard name is the one chosen in Add machine). |
 | `--state` | `VITALS_STATE` | `VITALS_STATE` | Credential state file. |
 | `--config` | `VITALS_CONFIG` | — | `KEY=VALUE` config file. If omitted, `/etc/vitals/agent.conf` or `~/.config/vitals/agent.conf` is used when present. |
 | `--once` | — | — | Collect and send one report, then exit. |
 | `--version` | — | — | Print the version. |
 
-Precedence is **flags > environment > config file**. The hub URL and enrollment key are only needed for the first contact on a new state file; after enrollment the per-device token is used.
+Precedence is **flags > environment > config file**. A single-use key that has already enrolled will be refused (`Invalid enrollment key`); generate a new install command in the dashboard.
 
-### Removing or re-enrolling a machine
+### Agent exit codes and re-enrolling
 
-Removing a machine in the dashboard deletes its history and revokes its token. A running agent will then get `401 Invalid device token` and exit (systemd will restart it, so stop the service first if you plan to remove the machine). To let that agent enroll again, clear its state file and restart it:
+- Exit code `3` means an operator must act: the device token was rejected (machine removed or re-keyed), or enrollment was refused (used/invalid key, wrong URL). Systemd is configured with `RestartPreventExitStatus=3`, so it does not spin in a restart loop.
+- To re-enroll, click **Generate install command** on the machine page and run the newly generated installer command on the machine. The installer replaces the config, removes the old state file, and restarts the service. From the CLI without the installer:
+  ```bash
+  sudo rm -f /var/lib/vitals/agent.json
+  sudo systemctl restart vitals-agent   # after updating /etc/vitals/agent.conf with the new key
+  ```
+- Removing a machine in the dashboard deletes its history and revokes its token immediately. A machine cannot re-enroll with its old key; you must generate a new install command.
 
-```bash
-# systemd installs
-sudo systemctl stop vitals-agent
-sudo rm -f /var/lib/vitals/agent.json
-sudo systemctl start vitals-agent
-# (re-running the install command is not required; the binary/config remain)
-
-# Termux / per-user installs
-rm -f ~/.local/state/vitals/agent.json
-~/.local/bin/vitals-agent --config ~/.config/vitals/agent.conf
-```
-
-Re-enrolling with the **same machine name** keeps the existing device ID and history and rotates the token. If you rename a machine in the dashboard, the agent's `VITALS_NAME` stays as it was at enrollment; the dashboard name is what matters.
-
-### Uninstall a machine's agent
+### Uninstall an agent
 
 ```bash
 # systemd installs
@@ -249,10 +299,15 @@ sudo systemctl disable --now vitals-agent
 sudo rm -f /etc/systemd/system/vitals-agent.service /etc/vitals/agent.conf /usr/local/bin/vitals-agent
 sudo rm -rf /etc/vitals /var/lib/vitals
 sudo systemctl daemon-reload
+# optionally remove the service user: sudo userdel vitals; sudo groupdel vitals
 
-# Termux / per-user installs
+# Termux
 sv-disable vitals 2>/dev/null || true
 rm -rf "$PREFIX/var/service/vitals" ~/.local/bin/vitals-agent ~/.config/vitals ~/.local/state/vitals
+
+# generic per-user Linux install
+pkill -f "$HOME/.local/bin/vitals-agent" 2>/dev/null || true
+rm -rf ~/.local/bin/vitals-agent ~/.config/vitals ~/.local/state/vitals
 ```
 
 Then remove the machine in the dashboard if you no longer want its history.
@@ -263,62 +318,73 @@ Everything is set through environment variables; there is no config file.
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `ADMIN_PASSWORD` | — | **Required**, at least 8 characters. The dashboard login password. |
-| `AGENT_KEY` | — | **Required**, at least 16 characters. Shared enrollment key. Use hex (e.g. `openssl rand -hex 24`) so it is safe in shell commands and config files. Changing it only affects future enrollments; already enrolled agents keep working. |
-| `SESSION_SECRET` | derived from password | Optional, at least 16 characters when set. HMAC key for session cookies. Every cookie signature also includes a fingerprint of `ADMIN_PASSWORD`, so rotating the password invalidates sessions either way. |
-| `COOKIE_SECURE` | `auto` | `auto` sets the `Secure` cookie flag when the request is TLS or `X-Forwarded-Proto: https`; `true`/`false` force it. |
-| `PORT` | `8080` | HTTP port the hub listens on. |
-| `LISTEN_ADDR` | `:$PORT` | Overrides the full listen address if needed. |
-| `VITALS_DB` | `./data/vitals.db` (`/data/vitals.db` in Docker) | SQLite database path. |
+| `ADMIN_PASSWORD` | — | **Required**, at least 12 characters. Example/placeholder values (`change-me…`, `password123`, …) are rejected. |
+| `COOKIE_SECURE` | `auto` | `auto` marks the cookie `Secure` when the request is HTTPS directly or through a trusted proxy; `true`/`false` force it. |
+| `TRUST_PROXY` | `auto` | Whether `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` may be believed. `auto` trusts them only when the TCP peer is loopback or a private address (Docker/Traefik/Coolify). Set `false` if the hub is directly exposed to the internet. |
+| `PORT` | `8080` | HTTP port the hub listens on (unprivileged). |
+| `LISTEN_ADDR` | `:$PORT` | Overrides the full listen address. |
+| `VITALS_DB` | `./data/vitals.db` (`/data/vitals.db` in Docker) | SQLite database path. In the container it must be an absolute path. |
 
-### What you can change in Settings
+`AGENT_KEY` and `SESSION_SECRET` from earlier versions are obsolete and ignored.
 
-- **Check-in interval** (5–3600 seconds, default 30). This is the hub-side value every machine without an override uses. It is returned in the response to each report, so it applies at each agent's **next check-in**. If an agent is currently sleeping for 60 seconds and you switch to 10 seconds, the worst case is one more 60-second sleep, then it reports every 10 seconds.
-- **Offline after** (2–20 missed check-ins, default 3). A machine is shown offline after `effective interval × misses` of silence — 90 seconds by default.
-- **Keep history for** (1–365 days, default 30). Pruning runs at hub startup and every 10 minutes, so lowering retention does not necessarily free space instantly.
-- **Per-machine interval override** on the machine page (**Edit → Custom interval**, 5–3600 seconds, or **Fleet default**). It follows the same next-check-in rule and is what the agent receives in its report response.
+### History retention, time ranges and zooming
 
-Every settings save bumps `config_version`; agent logs show it picking up changes:
+- **Check-in interval** (5–3600 seconds, default 30). Sent to each agent in its next report response and applied immediately after that response. A machine sleeping for 60 seconds may take up to one old interval to pick up a shorter setting, then follows the new one.
+- **Offline after** (2–20 missed check-ins, default 3). Offline after `effective interval × misses` of silence — 90 seconds by default.
+- **Keep history for** (1–365 days, default 30). Older reports are pruned at startup and every 10 minutes; the database uses incremental auto-vacuum so space can be reclaimed.
+- **Chart range buttons follow retention.** The API returns only the ranges that fit in your retention window:
+  - 30 days → `15m, 1h, 6h, 24h, 7d, 30d`
+  - 45 days → `…, 30d, 45d` (the full retention window is added when it is not a standard preset)
+  - 200 days → `…, 30d, 90d, 180d, 200d`
+  - 365 days → `…, 30d, 90d, 180d, 365d`
+  - 7 days → `15m, 1h, 6h, 24h, 7d`
+- **Drag to zoom.** Press and drag horizontally on the chart to select a subset of the current range; release to load that exact window (`GET /api/devices/{id}?from=…&to=…`). Zooming re-buckets the data at a finer resolution. Drag again to narrow further, **double-click** the chart or press **Reset zoom** to return to the preset you came from. Custom windows are clamped to `[now − retention, now]`; if retention shrinks, a preset request longer than retention falls back to the full retention window.
+- **Per-machine interval override** on the machine page (**Edit → Custom interval**, 5–3600 seconds, or **Fleet default**).
 
-```
-level=INFO msg="config updated from hub" interval=5s config_version=2
-```
-
-Machines that are offline when you save get the new interval on their first successful report after they return.
+Every settings save bumps `config_version`; agent logs show `config updated from hub interval=5s config_version=2`. Offline machines get new settings on their first successful report after returning.
 
 ## Security and privacy
 
-- **Dashboard auth**: one admin password, compared in constant time. No usernames, no multi-user roles, no OAuth/2FA.
-- **Sessions**: stateless HMAC-SHA256 cookie (`vitals_session`), `HttpOnly`, `SameSite=Lax`, `Path=/`, 14-day expiry, `Secure` when served over HTTPS / behind Coolify. Changing `ADMIN_PASSWORD` invalidates every session because a password fingerprint is part of the signature.
-- **Login throttling**: 8 failed attempts from the same TCP source within 15 minutes block further attempts for 15 minutes (`429` with `Retry-After`). Behind a reverse proxy all clients share the proxy's source address, which is fine for a single-admin dashboard; an attacker sending bad passwords can temporarily block the login form, so use a strong password and keep the dashboard on HTTPS.
-- **Agent auth**: `AGENT_KEY` is only accepted on `/api/agent/enroll`. Reports require the machine's own bearer token. The hub stores only SHA-256 hashes of device tokens; the plaintext token exists only in the agent's `0600` state file. Removing a machine revokes its token immediately.
-- **Enrollment semantics**: anyone with `AGENT_KEY` can enroll new machines and can re-enroll using an existing machine's name (which rotates that machine's token and keeps its history). Treat `AGENT_KEY` like a password; rotate it if it leaks. Existing agents are unaffected by a rotation.
-- **Transport**: reports are sent over HTTPS when the hub URL is `https://`. There is no application-level encryption: if you use `http://`, anyone on the path can read stats and process names. Use HTTPS via Coolify or a private network.
-- **Data sent by the agent**: CPU/memory/disk percentages and totals, 1-minute load, uptime, core count, and the top five processes by CPU and by memory (name, PID, CPU%, RSS). No command lines, no environment variables, no files.
-- **Web hardening**: strict Content-Security-Policy (`script-src 'self'`, `style-src 'self'`, no inline scripts/styles), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin`, no CORS, JSON-only state-changing endpoints with `SameSite=Lax` cookies, parameterized SQL, and HTML escaping of every server-provided string in the UI.
-- **Privacy**: fonts, CSS and JS are embedded in the hub binary. The dashboard makes no external requests. There is no telemetry.
-- **What is not covered**: if the hub VM itself dies, nothing alerts you (alert connectors are deferred). Use a free external uptime check against `/healthz` in the meantime.
+A security pass was run against authentication/access control, injection/XSS/CSRF, container hardening and rootless operation. The controls below are in the current code.
+
+- **No unauthenticated data access.** Every `/api/*` route that returns dashboard data or changes state requires a valid admin session. Public surfaces are only `/healthz` (status + version), `/install.sh` (no secrets), the three agent binaries plus `.sha256` manifests, and the static SPA shell. Unknown `/api/*` paths return JSON 404; methods are restricted to those registered.
+- **Server-side sessions.** Login creates a random 256-bit token stored in SQLite as a SHA-256 hash together with a fingerprint of the current admin password; the cookie is `HttpOnly`, `SameSite=Lax`, `Secure` when HTTPS is detected, and expires after **7 days**. Logout deletes the session row, so a copied cookie stops working immediately. Changing `ADMIN_PASSWORD` invalidates all sessions even if a row still exists. Only the hash is stored, never the raw session token.
+- **CSRF and cross-origin protection.** Cookie-authenticated state changes, login and logout reject cross-origin `Origin` / `Sec-Fetch-Site` headers; JSON endpoints require `Content-Type: application/json` (logout, install-key creation and delete require the same). There is no CORS permission; `SameSite=Lax` is an extra layer.
+- **Login throttling.** 8 failed attempts within 15 minutes from one client block further attempts from that client for 15 minutes (`429` + `Retry-After`). With `TRUST_PROXY=auto/true` behind Traefik/Coolify, the client IP comes from the right-most `X-Forwarded-For` entry appended by the trusted proxy, so an attacker cannot lock out the real admin. IPv6 clients are bucketed by `/64` so rotating addresses does not bypass the limit, and the limiter map is bounded. Failed and throttled logins are logged (never the password). If the hub is exposed directly without a proxy, set `TRUST_PROXY=false`; a distributed attack still relies on your password being strong.
+- **Per-machine enrollment keys.** Keys are 256-bit random values generated by an admin-authenticated endpoint, scoped to one pending machine, stored only as SHA-256, and **single-use**: the key hash is cleared atomically when the device token is issued. A key cannot create machines, enroll a different machine, or be replayed. Generating a new install command rotates the key and revokes the device token; the machine returns to Waiting. Keys are shown once in the dashboard; the install command never embeds them, and the installer reads the key from `/dev/tty` with echo disabled.
+- **Device tokens.** Random 256-bit bearer tokens, hashed at rest, required for reports; the enrollment key cannot report. Pending/revoked machines carry non-matching placeholder hashes. Tokens are only returned once by `/api/agent/enroll`. Removing a machine revokes its token immediately. If a token is rejected (or enrollment is refused), the agent exits with code 3 and systemd does not restart-loop.
+- **Input validation and output encoding.** All SQL is parameterized. Request bodies are size-limited and must be a single JSON object. Report ranges, timestamps, percentages, sizes, process counts and strings are validated/clamped. Machine names are limited to 48 characters of letters, numbers, spaces, dots, dashes and underscores — control, bidi and zero-width format characters are rejected. Every server/agent-provided string rendered by the dashboard is HTML-escaped; chart SVG and tooltips contain only constants and numbers. CSP is strict (`script-src 'self'`, `style-src 'self'`, no inline scripts or styles, `object-src 'none'`, `frame-ancestors 'none'`), plus `nosniff`, `X-Frame-Options: DENY` and `Referrer-Policy: same-origin`.
+- **HTTPS and headers.** `COOKIE_SECURE=auto` trusts `X-Forwarded-Proto: https` only from a trusted proxy, and HSTS (`max-age=31536000; includeSubDomains`) is emitted when the request is HTTPS. The installer refuses remote `http://` hub URLs and verifies the downloaded agent against a SHA-256 manifest from the hub. Always terminate TLS in front of the dashboard; do not expose plain HTTP.
+- **Report quota.** Each device token is subject to a generous rolling hourly limit (at least 120/hour, scaling with its interval up to 1600/hour) so a compromised or buggy agent cannot fill the disk in minutes; excess reports get `429`.
+- **File and container hardening.** SQLite files are created `0600`, `/data` is `0700`, and the image runs as UID/GID `10001` with no root entrypoint. The systemd installer runs the agent as an unprivileged `vitals` user with `0640 root:vitals` config, `0600` state, empty capability sets, private devices/tmp, read-only system and a `RestartPreventExitStatus=3`. The agent refuses config files with world access or group/world write bits and state files with any group/other permission.
+- **Secrets handling in the agent.** Agent logs never include keys or tokens. Config and state files are expected `0600` / `0640`; state writes are atomic and `0600`. Manual instructions avoid `--key` on the command line.
+- **What is not covered:** single-admin/password-only (no 2FA/OIDC), no application-level encryption of report contents (HTTPS is the transport control), no signed release keys beyond the hub-served SHA-256 manifest (which shares trust with the HTTPS server), no `govulncheck` in CI, base images/actions are tag-pinned rather than digest-pinned, and logs are process-local. If the hub VM dies, nothing alerts you (alert connectors are deferred); use an external uptime check on `/healthz`.
+- **Data sent:** CPU/memory/disk percentages and totals, 1-minute load, uptime, core count, hostname, OS/kernel/arch, and the top five processes by CPU and by memory (name, PID, CPU%, RSS). No command lines, environment variables or files.
 
 ## API overview
 
-Dashboard endpoints use the session cookie. Agent endpoints use bearer tokens. JSON responses are `application/json`; errors look like `{"error":"..."}`.
+Dashboard endpoints use the session cookie; state-changing requests need `Content-Type: application/json` and a same-origin `Origin`/`Sec-Fetch-Site` when sent by a browser. Agent endpoints use bearer tokens. Errors are `{"error":"..."}`.
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
 | `GET` | `/healthz` | none | `{"status":"ok","version":"0.1.0"}`. |
 | `POST` | `/api/auth/login` | none | `{"password":"..."}` → sets session cookie. |
-| `POST` | `/api/auth/logout` | cookie | Clears the session cookie. |
+| `POST` | `/api/auth/logout` | cookie (optional) | Body `{}`; deletes the session server-side and clears the cookie. |
 | `GET` | `/api/auth/me` | cookie | `{"authenticated":true,"version":"..."}` or `401`. |
 | `GET` | `/api/overview` | cookie | Summary, settings, and every machine with status, effective interval, latest report and 1-hour sparkline. |
-| `GET` | `/api/devices/{id}?range=1h` | cookie | Machine view plus bucketed series. `range` is one of `15m`, `1h`, `6h`, `24h`, `7d`, `30d`. |
-| `PATCH` | `/api/devices/{id}` | cookie | `{"name":"..."}` and/or `{"interval_override": 60}` (send `null` to return to the fleet default). |
+| `POST` | `/api/devices` | cookie | `{"name":"..."}` → `201` with `device` (pending), `settings`, and the one-time `install_key`. |
+| `POST` | `/api/devices/{id}/install-key` | cookie | Body `{}`; rotates the machine's single-use key, revokes its device token, returns `install_key` once and marks it pending. |
+| `GET` | `/api/devices/{id}?range=1h` | cookie | Machine view, bucketed `series`, and the retention-aware `ranges` list. Presets: `15m`, `1h`, `6h`, `24h`, or `1d`–`365d` (clamped to retention). |
+| `GET` | `/api/devices/{id}?from=…&to=…` | cookie | Custom zoom window (Unix seconds), clamped to `[now − retention, now]`; returns `series.range = "custom"`. |
+| `PATCH` | `/api/devices/{id}` | cookie | `{"name":"..."}` and/or `{"interval_override": 60}` (`null` returns to the fleet default). |
 | `DELETE` | `/api/devices/{id}` | cookie | Delete machine and history, revoke token. |
 | `GET` | `/api/settings` | cookie | Current hub settings. |
 | `PATCH` | `/api/settings` | cookie | Any of `interval_seconds`, `offline_after_misses`, `retention_days`. |
-| `POST` | `/api/agent/enroll` | Bearer `AGENT_KEY` | Enroll/rotate a machine; returns `device_id`, `device_token`, `interval_seconds`, `offline_after_seconds`, `config_version`, `server_time`. |
-| `POST` | `/api/agent/report` | Bearer device token | Store a report; returns `ok`, `interval_seconds`, `offline_after_seconds`, `config_version`, `server_time`. |
+| `POST` | `/api/agent/enroll` | Bearer single-use enrollment key | Consumes the key, binds the machine, returns `device_token`, `name`, `interval_seconds`, `offline_after_seconds`, `config_version`, `server_time`. |
+| `POST` | `/api/agent/report` | Bearer device token | Store a report (rate-limited); returns `ok`, `interval_seconds`, `offline_after_seconds`, `config_version`, `server_time`. |
 | `GET` | `/install.sh` | none | Self-contained installer script. |
 | `GET` | `/agent/vitals-agent-linux-{amd64,arm64,armv7}` | none | Embedded agent binaries. |
+| `GET` | `/agent/vitals-agent-linux-{amd64,arm64,armv7}.sha256` | none | SHA-256 manifest used by the installer. |
 
 Report payload (agent → hub):
 
@@ -334,32 +400,20 @@ Report payload (agent → hub):
 }
 ```
 
-A future alert connector can live inside the hub where reports are written, or poll `GET /api/overview`. Status is computed deterministically from `last_seen`, the machine's effective interval and `offline_after_misses`.
+A future alert connector can live inside the hub where reports are written, or poll `GET /api/overview`. Status is computed deterministically from `last_seen`, effective interval and `offline_after_misses`.
 
 ## Local development
 
-Requirements: Go 1.26+ (the Docker build uses `golang:1.27-alpine`). No Node.js or frontend build step is needed.
+Requirements: Go 1.26+ (Docker build uses `golang:1.27-alpine`). No Node.js or frontend build step is needed.
 
 ```bash
 make test                              # Go unit/HTTP tests
 make vet
 make build                             # cross-compiles embedded agents + builds hub and local agent
-ADMIN_PASSWORD=dev-admin-password \
-AGENT_KEY=dev-agent-key-0123456789 \
-COOKIE_SECURE=false make run           # http://localhost:8080
+make run                               # http://localhost:8080 with ADMIN_PASSWORD=dev-admin-password-123
 ```
 
-In a second terminal, run an agent against the local hub:
-
-```bash
-./bin/vitals-agent \
-  --url http://localhost:8080 \
-  --key dev-agent-key-0123456789 \
-  --name dev-box \
-  --state /tmp/vitals-dev-agent.json
-```
-
-On the test machine the production binaries are built with `make build`; `make agents` cross-compiles all three Linux agent targets into `server/agentbin/` before the hub is built, and `make clean` removes build output.
+`make run` uses `ADMIN_PASSWORD=dev-admin-password-123` by default; override it with your own environment if you like. In a second terminal, create a machine in the dashboard and run the generated command against `http://localhost:8080`, or run an agent manually with a config file (the enrollment key still comes from the dashboard).
 
 ### Demo data and screenshots
 
@@ -367,69 +421,72 @@ On the test machine the production binaries are built with `make build`; `make a
 
 ```bash
 python3 scripts/seed_demo.py /tmp/vitals-demo.db
-ADMIN_PASSWORD=demo-admin-pass \
-AGENT_KEY=demo-agent-key-0123456789 \
-SESSION_SECRET=demo-session-secret-0123456789 \
-COOKIE_SECURE=false \
-VITALS_DB=/tmp/vitals-demo.db ./bin/vitals
+ADMIN_PASSWORD=demo-admin-pass COOKIE_SECURE=false \
+  VITALS_DB=/tmp/vitals-demo.db ./bin/vitals
 ```
 
 The demo fleet has `atlas-01` (Ubuntu VM), `studio-vm` (Debian VM), `pixel-8` (Android/Termux) and `home-pi` (Raspberry Pi, offline for the last 47 minutes), with 30 days of synthetic 30-second history. Timestamps end when the script runs, so the three online machines go offline 90 seconds later under the normal 3-miss threshold. Re-run the script right before browsing or capturing screenshots.
 
-The images in `docs/screenshots/` were captured with Playwright from this demo database against a local hub on `http://127.0.0.1:8787` (which is why that address appears in the add-machine dialog).
+The images in `docs/screenshots/` were captured with Playwright from this demo database against a local hub (which is why `http://127.0.0.1:8787` appears in the dialogs).
 
 ### Project layout
 
 ```
 .
-├── agent/                     # vitals-agent: Go collector + HTTP client
-│   ├── main.go                # run loop, retries, dynamic interval handling
-│   ├── collect_linux.go       # /proc, statfs and process collectors
-│   ├── client.go              # enroll/report API client
-│   └── config.go / state.go   # flags/env/config file + 0600 token state
+├── agent/                     # vitals-agent: Go collector + minimal HTTPS client
+│   ├── main.go                # run loop, retries, dynamic interval, exit codes
+│   ├── collect_linux.go       # allocation-light, best-effort /proc collector
+│   ├── client.go / http.go    # enroll/report API + minimal HTTP/1.1 over TLS client
+│   ├── json.go / log.go       # small JSON codec, logger, flag parser
+│   ├── config.go / state.go   # flags/env/config file + 0600 token state
+│   ├── sysinfo.go
+│   └── *_test.go              # parser, HTTP/TLS, JSON and performance tests
 ├── server/                    # vitals hub: Go HTTP server + SQLite
 │   ├── main.go / config.go    # env config, graceful shutdown
-│   ├── store.go / series.go   # SQLite schema, queries, bucket averages, retention
-│   ├── auth.go / handlers.go  # sessions, login limiter, JSON API
-│   ├── web/                   # embedded dashboard (vanilla JS/CSS, local fonts)
+│   ├── store.go / series.go   # schema v2 + migrations, sessions, series, ranges
+│   ├── auth.go / ratelimit.go # password/session cookies, throttling, quotas, CSRF
+│   ├── handlers.go / server.go# JSON API, agent endpoints, security headers
+│   ├── web/                   # embedded dashboard + install.sh
 │   │   ├── index.html
 │   │   ├── assets/app.css, app.js, fonts/
-│   │   └── install.sh         # hub-hosted agent installer
-│   ├── agentbin/              # built agent binaries embedded into the hub (git-ignored except .gitkeep)
+│   │   └── install.sh
+│   ├── agentbin/              # built agent binaries embedded into the hub (ignored)
 │   └── server_test.go
 ├── scripts/seed_demo.py       # optional demo fleet generator
 ├── docs/screenshots/          # README images
-├── Dockerfile, docker-entrypoint.sh, docker-compose.yml, .env.example
+├── Dockerfile, docker-entrypoint.sh, docker-compose.yml, docker-compose.local.yml
+├── .env.example
 ├── Makefile, .github/workflows/ci.yml
 └── LICENSE
 ```
 
 ## Design notes and limits
 
-- **Linux only for now.** The agent reads `/proc` and `statfs("/")`; Termux works because it is Linux. There are no Windows or macOS collectors.
-- **Root disk only.** The disk metric covers `/` (useful for typical VMs and phones). Extra mounts are not collected yet.
-- **Process CPU is per-core.** One busy core shows 100%; a multi-threaded process can exceed 100%, capped at `cores × 100`. Only the top 5 by CPU and top 5 by memory from the latest report are kept.
-- **CPU on first report.** The very first collection takes a 100 ms baseline so one-shot reports show real numbers; later reports use the delta since the previous collection.
-- **Termux/Android limits.** Process visibility and some CPU data may be restricted by Android; battery optimisation can freeze the agent.
-- **Single admin.** There is one password and no user accounts, audit log or 2FA.
-- **No alerts yet.** Discord/email/ntfy connectors are intentionally left for the next step. The hub shows offline status; the hub itself is a single point of failure for alerting.
-- **Agent updates are manual.** Re-run the install command or replace the binary; there is no remote auto-update.
-- **SQLite concurrency.** The hub uses one SQLite connection with WAL and a busy timeout; this is intentionally conservative for a 3–4 machine fleet and plenty for a personal hub.
+- **Linux only for now.** The collector reads `/proc` and `statfs("/")`; Termux works because it is Linux. No Windows/macOS collectors.
+- **Root disk only.** The disk metric covers `/`. Extra mounts are not collected.
+- **Process CPU is per-core.** One busy core shows 100%; a multi-threaded process can exceed 100%, capped at `cores × 100`. Only the top 5 by CPU and top 5 by memory are kept.
+- **First report CPU.** The first collection takes a 100 ms baseline so one-shot reports show real numbers; later reports use deltas since the previous collection.
+- **Restricted `/proc` (Termux, hidepid).** Unreadable CPU/load/uptime/process sources report zero or fewer processes instead of failing the report. On Android, CPU may remain 0%.
+- **Single admin, no 2FA.** There is one password and no user accounts, audit log, OAuth or 2FA.
+- **Retention max is 365 days.** Chart ranges and custom zoom windows never exceed the configured retention window.
+- **No alerts yet.** Discord/email/ntfy connectors are intentionally left for the next step. The hub itself is a single point of failure for alerting.
+- **Agent updates are manual.** Generate a new install command and re-run the installer (new single-use key; state is reset and re-enrolled).
+- **SQLite concurrency.** One connection with WAL and a busy timeout is intentionally conservative for a 3–4 machine fleet and plenty for a personal hub.
 
 ## Roadmap
 
 - Alert connectors (Discord, email, ntfy, Telegram) with down/up, restart, disk threshold and sustained CPU/memory rules.
 - Optional public status page or read-only API tokens.
 - Additional mount metrics and phone battery/charging state.
-- Windows/macOS agent collectors if there is demand.
+- Windows/macOS collectors if there is demand.
 
 ## License and credits
 
 Vitals is released under the [MIT License](LICENSE).
 
-The dashboard bundles the following fonts, all under the SIL Open Font License 1.1 (license texts are in `server/web/assets/fonts/`):
+The dashboard bundles the following fonts, both under the SIL Open Font License 1.1 (license texts are in `server/web/assets/fonts/`):
 
 - **IBM Plex Sans** — © 2017 IBM Corp.
 - **IBM Plex Mono** — © 2017 IBM Corp.
 
-Icons are hand-drawn inline SVGs; charts are custom SVG rendered by ~200 lines of vanilla JavaScript. No frontend framework, charting library, analytics or external request is involved.
+Icons are hand-drawn inline SVGs; charts are custom SVG rendered by vanilla JavaScript. No frontend framework, charting library, analytics or external request is involved.

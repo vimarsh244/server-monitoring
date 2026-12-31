@@ -32,10 +32,9 @@ vet:
 # Local development hub. Override the defaults with your own environment.
 run:
 	@mkdir -p data
-	ADMIN_PASSWORD="$${ADMIN_PASSWORD:-dev-admin-password}" \
-	AGENT_KEY="$${AGENT_KEY:-dev-agent-key-0123456789}" \
-	SESSION_SECRET="$${SESSION_SECRET:-dev-session-secret-0123456789}" \
+	ADMIN_PASSWORD="$${ADMIN_PASSWORD:-dev-admin-password-123}" \
 	COOKIE_SECURE="$${COOKIE_SECURE:-false}" \
+	TRUST_PROXY="$${TRUST_PROXY:-auto}" \
 	VITALS_DB="$${VITALS_DB:-./data/vitals.db}" \
 	./bin/vitals
 

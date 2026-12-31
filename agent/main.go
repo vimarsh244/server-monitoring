@@ -15,6 +15,13 @@ import (
 
 var version = "0.1.0"
 
+// operatorError marks failures that need a human to act (a revoked token, a
+// used or invalid enrollment key, or a wrong hub URL). main exits with code 3
+// for these, and the systemd unit does not restart on that code.
+type operatorError struct{ msg string }
+
+func (e *operatorError) Error() string { return e.msg }
+
 func main() {
 	cfg, err := loadConfig(os.Args[1:])
 	if err != nil {
@@ -34,6 +41,10 @@ func main() {
 
 	if err := run(ctx, cfg, logger); err != nil && !errors.Is(err, context.Canceled) {
 		logger.Error("agent stopped", "err", err)
+		var oe *operatorError
+		if errors.As(err, &oe) {
+			os.Exit(3)
+		}
 		os.Exit(1)
 	}
 }
@@ -95,9 +106,8 @@ func run(ctx context.Context, cfg Config, logger *agentLogger) error {
 			if ctx.Err() != nil {
 				return nil
 			}
-			var ae *apiError
-			if errors.As(err, &ae) && ae.Status == statusUnauthorized {
-				return fmt.Errorf("hub rejected this machine's token (%s). If the machine was removed or the hub database was reset, delete %s and restart the agent to enroll again", ae.Message, cfg.StatePath)
+			if isAuthRefusal(err) {
+				return &operatorError{fmt.Sprintf("hub rejected this machine's credentials (%s). If the machine was removed, re-keyed, or the hub database was reset, generate a new install command in the dashboard and rerun the installer with the new enrollment key (manual installs: remove %s first)", err.Error(), cfg.StatePath)}
 			}
 			logger.Warn("report failed; will retry", "err", err, "retry_in", retryBackoff.String())
 			if !sleepCtx(ctx, retryBackoff) {
@@ -163,8 +173,8 @@ func enrollWithRetry(ctx context.Context, client *apiClient, cfg Config, logger 
 			return State{}, ctx.Err()
 		}
 		var ae *apiError
-		if errors.As(err, &ae) && (ae.Status == statusUnauthorized || ae.Status == statusForbidden || ae.Status == statusBadRequest) {
-			return State{}, fmt.Errorf("enrollment was refused by the hub: %s (check VITALS_KEY and VITALS_NAME)", ae.Message)
+		if errors.As(err, &ae) && (ae.Status == statusUnauthorized || ae.Status == statusForbidden || ae.Status == statusBadRequest || ae.Status == statusNotFound) {
+			return State{}, &operatorError{fmt.Sprintf("enrollment was refused by the hub: %s. Enrollment keys are single-use, so generate a new install command in the dashboard and paste the new key (or check VITALS_URL)", ae.Message)}
 		}
 		logger.Warn("enrollment failed; retrying", "err", err, "retry_in", backoff.String())
 		if !sleepCtx(ctx, backoff) {
