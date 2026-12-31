@@ -1,0 +1,20 @@
+services:
+  vitals:
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-0.1.0}
+    image: vitals:local
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env (at least 8 characters)}
+      AGENT_KEY: ${AGENT_KEY:?Set AGENT_KEY in .env (at least 16 characters)}
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-auto}
+    volumes:
+      - vitals-data:/data
+
+volumes:
+  vitals-data:
