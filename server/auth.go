@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/pbkdf2"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -18,6 +19,18 @@ const (
 	loginMaxFailures  = 8
 	loginWindow       = 15 * time.Minute
 	maxLimiterEntries = 4096
+
+	// The admin password is stretched with PBKDF2-HMAC-SHA256 so neither the
+	// in-memory verifier nor the fingerprint stored in the sessions table can
+	// be turned into a cheap offline dictionary attack if the database leaks.
+	// OWASP's current recommendation for PBKDF2-HMAC-SHA256 is 600k iterations.
+	passwordHashIterations = 600_000
+	passwordHashKeyLen     = 32
+)
+
+var (
+	passwordHashSalt = []byte("vitals admin password hash v1")
+	passwordFPSalt   = []byte("vitals session password fingerprint v1")
 )
 
 // Auth handles the admin password, cookie policy, proxy-header trust and
@@ -33,18 +46,46 @@ type Auth struct {
 }
 
 func newAuth(adminPassword, cookieSecure, trustProxy string) *Auth {
-	h := sha256.Sum256([]byte(adminPassword))
+	h := derivePasswordHash(adminPassword)
+	fp := derivePasswordFingerprint(h)
 	return &Auth{
 		adminHash:    h,
-		passwordFP:   hex.EncodeToString(h[:]),
+		passwordFP:   hex.EncodeToString(fp[:]),
 		cookieSecure: cookieSecure,
 		trustProxy:   trustProxy,
 		limiter:      &loginLimiter{entries: make(map[string]*limitEntry)},
 	}
 }
 
+// derivePasswordHash stretches a candidate password with PBKDF2. It runs once
+// per login attempt (and once at startup for the configured password).
+func derivePasswordHash(password string) [32]byte {
+	key, err := pbkdf2.Key(sha256.New, password, passwordHashSalt, passwordHashIterations, passwordHashKeyLen)
+	if err != nil {
+		// Only invalid KDF parameters (constants above) can cause this.
+		panic("invalid password hash parameters: " + err.Error())
+	}
+	var out [32]byte
+	copy(out[:], key)
+	return out
+}
+
+// derivePasswordFingerprint turns the stretched admin hash into the value
+// persisted in the sessions table. It is domain-separated so the database
+// never contains the exact verifier held in memory; verifying a guessed
+// password still requires the expensive PBKDF2 derivation above.
+func derivePasswordFingerprint(adminHash [32]byte) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write(passwordFPSalt)
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(adminHash[:])
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
 func (a *Auth) CheckPassword(password string) bool {
-	h := sha256.Sum256([]byte(password))
+	h := derivePasswordHash(password)
 	return subtle.ConstantTimeCompare(h[:], a.adminHash[:]) == 1
 }
 
@@ -132,52 +173,30 @@ type loginLimiter struct {
 	entries map[string]*limitEntry
 }
 
-func (l *loginLimiter) allow(key string, now time.Time) (bool, time.Duration) {
+// attempt reserves a login attempt for key and reports whether the caller may
+// check the password. Counting the attempt before the password check (instead
+// of after a failure) closes the check-then-act race where many concurrent
+// requests all pass the throttle before any of them records a failure. A
+// successful login clears the counter with reset.
+func (l *loginLimiter) attempt(key string, now time.Time) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	e, ok := l.entries[key]
-	if !ok {
-		return true, 0
-	}
-	if !e.blockedUntil.IsZero() {
-		if now.Before(e.blockedUntil) {
-			return false, e.blockedUntil.Sub(now)
+	if ok {
+		if !e.blockedUntil.IsZero() {
+			if now.Before(e.blockedUntil) {
+				return false, e.blockedUntil.Sub(now)
+			}
+			delete(l.entries, key)
+			e, ok = nil, false
+		} else if now.Sub(e.windowStart) > loginWindow {
+			delete(l.entries, key)
+			e, ok = nil, false
 		}
-		delete(l.entries, key)
-		return true, 0
 	}
-	if now.Sub(e.windowStart) > loginWindow {
-		delete(l.entries, key)
-	}
-	return true, 0
-}
-
-func (l *loginLimiter) fail(key string, now time.Time) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	e, ok := l.entries[key]
-	if !ok || now.Sub(e.windowStart) > loginWindow {
-		if !ok && len(l.entries) >= maxLimiterEntries {
-			// Keep memory bounded under a distributed attack: drop expired
-			// entries first, then evict the oldest window if still full.
-			for k, v := range l.entries {
-				if now.Sub(v.windowStart) > loginWindow && (v.blockedUntil.IsZero() || !now.Before(v.blockedUntil)) {
-					delete(l.entries, k)
-				}
-			}
-			for len(l.entries) >= maxLimiterEntries {
-				oldestKey := ""
-				var oldest time.Time
-				for k, v := range l.entries {
-					if oldestKey == "" || v.windowStart.Before(oldest) {
-						oldestKey, oldest = k, v.windowStart
-					}
-				}
-				if oldestKey == "" {
-					break
-				}
-				delete(l.entries, oldestKey)
-			}
+	if !ok {
+		if len(l.entries) >= maxLimiterEntries {
+			l.evictLocked(now)
 		}
 		e = &limitEntry{windowStart: now}
 		l.entries[key] = e
@@ -185,6 +204,42 @@ func (l *loginLimiter) fail(key string, now time.Time) {
 	e.failures++
 	if e.failures >= loginMaxFailures {
 		e.blockedUntil = now.Add(loginWindow)
+	}
+	return true, 0
+}
+
+// evictLocked keeps memory bounded under a distributed attack. It drops
+// expired entries first, then entries that are not actively blocked, so a
+// flood of fresh keys cannot lift a current block. If every entry is blocked
+// it still evicts the soonest-expiring block.
+func (l *loginLimiter) evictLocked(now time.Time) {
+	for k, v := range l.entries {
+		if now.Sub(v.windowStart) > loginWindow && (v.blockedUntil.IsZero() || !now.Before(v.blockedUntil)) {
+			delete(l.entries, k)
+		}
+	}
+	for len(l.entries) >= maxLimiterEntries {
+		oldestKey := ""
+		var oldest time.Time
+		for k, v := range l.entries {
+			if !v.blockedUntil.IsZero() && now.Before(v.blockedUntil) {
+				continue
+			}
+			if oldestKey == "" || v.windowStart.Before(oldest) {
+				oldestKey, oldest = k, v.windowStart
+			}
+		}
+		if oldestKey == "" {
+			for k, v := range l.entries {
+				if oldestKey == "" || v.blockedUntil.Before(oldest) {
+					oldestKey, oldest = k, v.blockedUntil
+				}
+			}
+		}
+		if oldestKey == "" {
+			return
+		}
+		delete(l.entries, oldestKey)
 	}
 }
 
@@ -212,7 +267,9 @@ func parseIP(value string) net.IP {
 // one appended by the nearest trusted proxy.
 func clientIP(r *http.Request, trustProxy bool) string {
 	if trustProxy {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		// Join every header line: some proxies append the observed peer as a
+		// separate X-Forwarded-For line instead of comma-joining values.
+		if xff := strings.Join(r.Header.Values("X-Forwarded-For"), ","); xff != "" {
 			parts := strings.Split(xff, ",")
 			for i := len(parts) - 1; i >= 0; i-- {
 				if ip := parseIP(parts[i]); ip != nil {
@@ -253,7 +310,8 @@ func (s *Server) requestIP(r *http.Request) string {
 // Sec-Fetch-Site headers) are unaffected. X-Forwarded-Host is only honoured
 // when trustProxy is true (the request came from a trusted reverse proxy), so
 // an untrusted client cannot make its own Origin pass as same-origin by
-// supplying that header.
+// supplying that header. All header lines are considered and the nearest
+// (right-most) value wins.
 func sameOriginRequest(r *http.Request, trustProxy bool) bool {
 	if site := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); site != "" {
 		if site != "same-origin" && site != "none" {
@@ -269,8 +327,14 @@ func sameOriginRequest(r *http.Request, trustProxy bool) bool {
 		return false
 	}
 	allowed := []string{r.Host}
-	if xfh := r.Header.Get("X-Forwarded-Host"); trustProxy && xfh != "" {
-		allowed = append(allowed, strings.TrimSpace(strings.Split(xfh, ",")[0]))
+	if trustProxy {
+		if vals := r.Header.Values("X-Forwarded-Host"); len(vals) > 0 {
+			// The nearest proxy's value is the right-most entry across all lines.
+			parts := strings.Split(strings.Join(vals, ","), ",")
+			if host := strings.TrimSpace(parts[len(parts)-1]); host != "" {
+				allowed = append(allowed, host)
+			}
+		}
 	}
 	for _, host := range allowed {
 		if host != "" && strings.EqualFold(u.Host, host) {

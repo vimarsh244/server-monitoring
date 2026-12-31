@@ -104,7 +104,7 @@ func TestSaveReportPreparedWritePath(t *testing.T) {
 		TopCPU: []Process{{Name: "postgres", PID: 1, CPU: 1.2, Mem: 2}},
 		TopMem: []Process{{Name: "node", PID: 2, CPU: 3.4, Mem: 5}},
 	}
-	if err := s.SaveReport(ctx, dev.ID, "10.0.0.1", "v1", first, 1100); err != nil {
+	if err := s.SaveReport(ctx, dev.ID, dev.TokenHash, "10.0.0.1", "v1", first, 1100); err != nil {
 		t.Fatalf("SaveReport first: %v", err)
 	}
 	second := ReportInput{
@@ -114,7 +114,7 @@ func TestSaveReportPreparedWritePath(t *testing.T) {
 		TopMem: []Process{{Name: "redis", PID: 4, CPU: 0.5, Mem: 9}},
 	}
 	// Empty agent_version must keep the previously stored version.
-	if err := s.SaveReport(ctx, dev.ID, "10.0.0.2", "", second, 1140); err != nil {
+	if err := s.SaveReport(ctx, dev.ID, dev.TokenHash, "10.0.0.2", "", second, 1140); err != nil {
 		t.Fatalf("SaveReport second: %v", err)
 	}
 	latest, err := s.GetLatestReport(ctx, dev.ID)
@@ -175,7 +175,7 @@ func TestConcurrentReadsAndWritesWithConnectionPool(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < writesPerWriter; i++ {
 				ts := int64(1000 + w*writesPerWriter + i)
-				if err := s.SaveReport(ctx, dev.ID, fmt.Sprintf("10.0.0.%d", w+1), "v1", rep, ts); err != nil {
+				if err := s.SaveReport(ctx, dev.ID, dev.TokenHash, fmt.Sprintf("10.0.0.%d", w+1), "v1", rep, ts); err != nil {
 					errCh <- fmt.Errorf("writer %d save report: %w", w, err)
 					return
 				}
