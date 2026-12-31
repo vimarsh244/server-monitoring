@@ -172,15 +172,73 @@ func chooseStep(span int64, maxPoints int) int64 {
 	return ((minStep + 86399) / 86400) * 86400
 }
 
+const seriesGroupSQL = `
+	SELECT (ts / ?1) * ?1 AS bucket, AVG(cpu), AVG(mem), AVG(disk), AVG(load1), COUNT(*)
+	FROM reports
+	WHERE device_id = ?2 AND ts >= ?3 AND ts <= ?4
+	GROUP BY bucket
+	ORDER BY bucket ASC`
+
+// seriesRangeScanThreshold is the bucket size (seconds) from which a range
+// scan per bucket beats one GROUP BY over the whole window. With the default
+// 30s reporting interval, step >= 600 means at least ~20 reports per bucket,
+// which is where avoiding SQLite's temp B-tree for GROUP BY starts to win.
+const seriesRangeScanThreshold = 600
+
+// seriesUnionMaxBuckets bounds the number of UNION ALL arms in the range-scan
+// query (SQLite's SQLITE_MAX_COMPOUND_SELECT defaults to 500). chooseStep with
+// maxPoints=180 keeps real requests well below this; anything larger falls
+// back to GROUP BY.
+const seriesUnionMaxBuckets = 256
+
+func useRangeScanSeries(step int64) bool {
+	return step >= seriesRangeScanThreshold
+}
+
+// seriesUnionSQL builds one aggregate SELECT per bucket. Each arm does an
+// index range scan over its own bucket, so SQLite never has to maintain a
+// temp B-tree of every report row the way GROUP BY over an expression does.
+// The ordinal column keeps the output explicitly in bucket order.
+func seriesUnionSQL(buckets int) string {
+	var b strings.Builder
+	b.Grow(buckets * 210)
+	for i := 0; i < buckets; i++ {
+		if i > 0 {
+			b.WriteString(" UNION ALL ")
+		}
+		lo := 2 + 2*i
+		fmt.Fprintf(&b,
+			`SELECT %d AS ord, COALESCE(SUM(cpu), 0), COALESCE(SUM(mem), 0), COALESCE(SUM(disk), 0), COALESCE(SUM(load1), 0), COUNT(*) `+
+				`FROM reports WHERE device_id = ?1 AND ts >= ?%d AND ts <= ?%d`,
+			i, lo, lo+1)
+	}
+	b.WriteString(" ORDER BY 1")
+	return b.String()
+}
+
 // QuerySeries returns bucket averages for a machine. The bucket grid is
 // anchored to the Unix epoch so results stay stable as time moves.
 func (s *Store) QuerySeries(ctx context.Context, deviceID string, since, until, step int64) ([]SeriesPoint, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT (ts / ?) * ? AS bucket, AVG(cpu), AVG(mem), AVG(disk), AVG(load1), COUNT(*)
-		FROM reports
-		WHERE device_id = ? AND ts >= ? AND ts <= ?
-		GROUP BY bucket
-		ORDER BY bucket ASC`, step, step, deviceID, since, until)
+	if step <= 0 || until < since {
+		return []SeriesPoint{}, nil
+	}
+	first := (since / step) * step
+	buckets := int((until-first)/step) + 1
+	// Pre-1970 timestamps (negative ts) round toward zero in SQLite's integer
+	// division, which does not match a simple floor grid; keep those on the
+	// GROUP BY path.
+	if since >= 0 && useRangeScanSeries(step) && buckets > 0 && buckets <= seriesUnionMaxBuckets {
+		return s.querySeriesRangeScan(ctx, deviceID, since, until, step, first, buckets)
+	}
+	return s.querySeriesGroupBy(ctx, deviceID, since, until, step)
+}
+
+func (s *Store) querySeriesGroupBy(ctx context.Context, deviceID string, since, until, step int64) ([]SeriesPoint, error) {
+	stmt, err := s.prepared(ctx, "series:group", seriesGroupSQL)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := stmt.QueryContext(ctx, step, deviceID, since, until)
 	if err != nil {
 		return nil, err
 	}
@@ -195,6 +253,51 @@ func (s *Store) QuerySeries(ctx context.Context, deviceID string, since, until, 
 		p.Mem = round2(p.Mem)
 		p.Disk = round2(p.Disk)
 		p.Load = round2(p.Load)
+		points = append(points, p)
+	}
+	return points, rows.Err()
+}
+
+func (s *Store) querySeriesRangeScan(ctx context.Context, deviceID string, since, until, step, first int64, buckets int) ([]SeriesPoint, error) {
+	stmt, err := s.prepared(ctx, "series:range:"+strconv.Itoa(buckets), seriesUnionSQL(buckets))
+	if err != nil {
+		return nil, err
+	}
+	args := make([]any, 0, 1+2*buckets)
+	args = append(args, deviceID)
+	for i := 0; i < buckets; i++ {
+		lo := first + int64(i)*step
+		hi := lo + step - 1
+		if lo < since {
+			lo = since
+		}
+		if hi > until {
+			hi = until
+		}
+		args = append(args, lo, hi)
+	}
+	rows, err := stmt.QueryContext(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	points := make([]SeriesPoint, 0, buckets)
+	for rows.Next() {
+		var p SeriesPoint
+		var ord int
+		var cpu, mem, disk, load float64
+		if err := rows.Scan(&ord, &cpu, &mem, &disk, &load, &p.N); err != nil {
+			return nil, err
+		}
+		if p.N == 0 || ord < 0 || ord >= buckets {
+			continue
+		}
+		n := float64(p.N)
+		p.T = first + int64(ord)*step
+		p.CPU = round2(cpu / n)
+		p.Mem = round2(mem / n)
+		p.Disk = round2(disk / n)
+		p.Load = round2(load / n)
 		points = append(points, p)
 	}
 	return points, rows.Err()
