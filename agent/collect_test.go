@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"math/rand"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // makeStatLine builds a realistic /proc/<pid>/stat line. utime is field 14
@@ -592,6 +594,66 @@ func TestCollectorBuffersReused(t *testing.T) {
 	}
 	if cap(c.buf) > 8192 || cap(c.names) > 8192 {
 		t.Fatalf("unexpected retained scratch capacity: buf=%d names=%d", cap(c.buf), cap(c.names))
+	}
+}
+
+func TestReadAllFDReadsLargeFiles(t *testing.T) {
+	// A short read ends the file early; files larger than the scratch buffer
+	// must keep reading until the final short read, including exact capacity
+	// multiples where the reader has to grow the buffer.
+	for _, size := range []int{0, 1, 4095, 4096, 4097, 20000, 8192} {
+		data := make([]byte, size)
+		for i := range data {
+			data[i] = byte('a' + i%26)
+		}
+		path := filepath.Join(t.TempDir(), "file")
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, rerr := readAllFD(int(f.Fd()), make([]byte, 0, 4096))
+		_ = f.Close()
+		if rerr != nil {
+			t.Fatalf("size %d: %v", size, rerr)
+		}
+		if !bytes.Equal(got, data) {
+			t.Fatalf("size %d: read %d bytes, content mismatch", size, len(got))
+		}
+	}
+}
+
+func TestReadAllFDStopsOnShortRead(t *testing.T) {
+	// A short read is treated as EOF, so the reader must not issue another
+	// read() (which would block here) or every proc file would cost two reads.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	if _, err := w.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		data []byte
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		data, err := readAllFD(int(r.Fd()), make([]byte, 0, 4096))
+		done <- result{data, err}
+	}()
+	select {
+	case res := <-done:
+		if res.err != nil || !bytes.Equal(res.data, []byte("hello")) {
+			t.Fatalf("readAllFD = %q, %v", res.data, res.err)
+		}
+	case <-time.After(2 * time.Second):
+		_ = w.Close()
+		t.Fatal("readAllFD waited for EOF after a short read")
 	}
 }
 

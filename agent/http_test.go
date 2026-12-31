@@ -315,6 +315,49 @@ func TestClientResponseFraming(t *testing.T) {
 	}
 }
 
+func TestClientLongHeaderLine(t *testing.T) {
+	// A single header line longer than the bufio reader buffer exercises the
+	// continuation path in readLineLimited.
+	long := strings.Repeat("a", 5000)
+	status, body, err := rawExchange(t, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Long: "+long+"\r\n\r\nok")
+	if err != nil || status != 200 || string(body) != "ok" {
+		t.Fatalf("long header line: status=%d body=%q err=%v", status, body, err)
+	}
+	// A line beyond the per-line cap is still rejected.
+	tooLong := strings.Repeat("a", maxHeaderLine+10)
+	if _, _, err := rawExchange(t, "HTTP/1.1 200 OK\r\nX-Long: "+tooLong+"\r\nContent-Length: 0\r\n\r\n"); err == nil {
+		t.Fatal("overlong header line should be rejected")
+	}
+}
+
+func TestClientProxyEnvReadOnce(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true,"device_id":"d","device_token":"t","name":"n","interval_seconds":30,"config_version":1}`)
+	}))
+	defer proxy.Close()
+	t.Setenv("HTTP_PROXY", proxy.URL)
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	t.Setenv("http_proxy", "")
+	t.Setenv("https_proxy", "")
+	t.Setenv("REQUEST_METHOD", "")
+
+	client, err := newAPIClient("http://hub.invalid:8080", "key", "0.1.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.proxyEnv(); err != nil {
+		t.Fatal(err)
+	}
+	// Proxy environment is captured once per client; later environment changes
+	// (which a daemon never makes) must not re-parse or break the connection.
+	t.Setenv("HTTP_PROXY", "socks5://127.0.0.1:1")
+	if _, err := client.enroll(context.Background(), enrollRequest{Name: "vm"}); err != nil {
+		t.Fatalf("cached proxy config should be reused: %v", err)
+	}
+}
+
 func TestClientResponseSizeCaps(t *testing.T) {
 	// Content-Length larger than the cap is truncated at maxResponseBytes,
 	// matching io.LimitReader in the old implementation.

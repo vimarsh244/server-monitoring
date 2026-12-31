@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 )
 
 const (
@@ -197,6 +198,10 @@ type apiClient struct {
 	key      string
 	version  string
 	rootCAs  *x509.CertPool // nil uses the system root pool; tests inject a pool
+
+	proxyOnce sync.Once
+	proxies   *proxyEnv
+	proxyErr  error
 }
 
 func newAPIClient(baseURL, key, agentVersion string) (*apiClient, error) {
@@ -209,6 +214,16 @@ func newAPIClient(baseURL, key, agentVersion string) (*apiClient, error) {
 		key:      key,
 		version:  agentVersion,
 	}, nil
+}
+
+// proxyEnv returns the process proxy configuration, parsed once per client.
+// Environment variables are fixed for the lifetime of the agent process and
+// re-parsing NO_PROXY on every report is wasted work.
+func (c *apiClient) proxyEnv() (*proxyEnv, error) {
+	c.proxyOnce.Do(func() {
+		c.proxies, c.proxyErr = loadProxyEnv()
+	})
+	return c.proxies, c.proxyErr
 }
 
 func (c *apiClient) enroll(ctx context.Context, meta enrollRequest) (agentConfig, error) {

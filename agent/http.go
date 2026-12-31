@@ -365,7 +365,7 @@ func (c *apiClient) roundTrip(ctx context.Context, method, path, bearer string, 
 	if !validHeaderValue(c.version) {
 		return 0, nil, errors.New("invalid agent version")
 	}
-	proxies, err := loadProxyEnv()
+	proxies, err := c.proxyEnv()
 	if err != nil {
 		return 0, nil, err
 	}
@@ -456,7 +456,10 @@ func (c *apiClient) roundTrip(ctx context.Context, method, path, bearer string, 
 		return 0, nil, err
 	}
 
-	br := bufio.NewReaderSize(conn, 4096)
+	// Hub responses are small (a few hundred bytes of headers and JSON).
+	// A 1 KiB buffer covers them in one read without allocating 4 KiB per
+	// report; longer header lines still work via the continuation path.
+	br := bufio.NewReaderSize(conn, 1024)
 	status, headers, err := readResponseHead(br)
 	if err != nil {
 		return 0, nil, err
@@ -498,7 +501,7 @@ func sendConnect(conn net.Conn, addr, hostHeader, proxyAuth string) error {
 	if err := writeAll(conn, req.Bytes()); err != nil {
 		return err
 	}
-	br := bufio.NewReaderSize(conn, 4096)
+	br := bufio.NewReaderSize(conn, 1024)
 	status, _, err := readResponseHead(br)
 	if err != nil {
 		return fmt.Errorf("proxy CONNECT failed: %w", err)
@@ -532,10 +535,32 @@ func validHeaderValue(v string) bool {
 	return true
 }
 
+func trimLineEnding(line []byte) []byte {
+	if n := len(line); n > 0 && line[n-1] == '\n' {
+		line = line[:n-1]
+	}
+	if n := len(line); n > 0 && line[n-1] == '\r' {
+		line = line[:n-1]
+	}
+	return line
+}
+
 func readLineLimited(br *bufio.Reader, limit int) (string, error) {
-	var line []byte
+	// Common case: the whole line is in the bufio buffer. Convert the
+	// trimmed slice once instead of copying into a fresh []byte first.
+	frag, err := br.ReadSlice('\n')
+	if err == nil {
+		if len(frag) > limit {
+			return "", errors.New("HTTP header or line too long")
+		}
+		return string(trimLineEnding(frag)), nil
+	}
+	if err != bufio.ErrBufferFull {
+		return "", err
+	}
+	line := append([]byte(nil), frag...)
 	for {
-		frag, err := br.ReadSlice('\n')
+		frag, err = br.ReadSlice('\n')
 		if len(line)+len(frag) > limit {
 			return "", errors.New("HTTP header or line too long")
 		}
@@ -547,13 +572,7 @@ func readLineLimited(br *bufio.Reader, limit int) (string, error) {
 			return "", err
 		}
 	}
-	if n := len(line); n > 0 && line[n-1] == '\n' {
-		line = line[:n-1]
-	}
-	if n := len(line); n > 0 && line[n-1] == '\r' {
-		line = line[:n-1]
-	}
-	return string(line), nil
+	return string(trimLineEnding(line)), nil
 }
 
 type responseHeaders struct {
@@ -595,10 +614,10 @@ func readResponseHead(br *bufio.Reader) (int, responseHeaders, error) {
 			if colon <= 0 {
 				return 0, headers, errors.New("malformed HTTP response header")
 			}
-			name := strings.ToLower(strings.TrimSpace(line[:colon]))
+			name := strings.TrimSpace(line[:colon])
 			value := strings.TrimSpace(line[colon+1:])
-			switch name {
-			case "content-length":
+			switch {
+			case strings.EqualFold(name, "content-length"):
 				n, err := parseContentLength(value)
 				if err != nil {
 					return 0, headers, err
@@ -607,13 +626,13 @@ func readResponseHead(br *bufio.Reader) (int, responseHeaders, error) {
 					return 0, headers, errors.New("conflicting Content-Length headers")
 				}
 				headers.contentLength = n
-			case "transfer-encoding":
+			case strings.EqualFold(name, "transfer-encoding"):
 				for _, token := range strings.Split(value, ",") {
-					token = strings.ToLower(strings.TrimSpace(token))
-					if token == "" || token == "identity" {
+					token = strings.TrimSpace(token)
+					if token == "" || strings.EqualFold(token, "identity") {
 						continue
 					}
-					if token == "chunked" {
+					if strings.EqualFold(token, "chunked") {
 						if !sawTE {
 							headers.chunked = true
 							sawTE = true
@@ -622,7 +641,7 @@ func readResponseHead(br *bufio.Reader) (int, responseHeaders, error) {
 					}
 					return 0, headers, fmt.Errorf("unsupported Transfer-Encoding %q", token)
 				}
-			case "content-encoding":
+			case strings.EqualFold(name, "content-encoding"):
 				if value != "" && !strings.EqualFold(value, "identity") {
 					return 0, headers, fmt.Errorf("unsupported Content-Encoding %q", value)
 				}
