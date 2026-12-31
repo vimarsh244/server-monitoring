@@ -99,8 +99,8 @@ Your numbers depend on core count and process count. Run the agent benchmarks wi
 | --- | --- | --- |
 | Hub binary directly | No | Run as any user. It binds port `8080` (unprivileged), needs a writable folder for the SQLite file, and reads only env vars. |
 | Hub in Docker / Coolify | No (inside the container) | The image runs as UID/GID `10001` from the start; there is no root entrypoint step. Docker/Coolify itself is managed by the platform. Named volumes inherit ownership; a host bind mount at `/data` must be owned by `10001:10001`. |
-| Agent as a normal user (Termux or manual install) | No | Reads world-readable `/proc` files, writes its state under `~/.local/state/vitals/` (`0600`), and makes outbound HTTPS requests. |
-| Linux server installer with `sudo` (optional) | Only for the installation step | It writes `/usr/local/bin`, `/etc/vitals`, a systemd unit, and creates a `vitals` system user. The agent service itself runs as that unprivileged user, not as root. |
+| Agent installer (default, normal user): Linux or Termux | No | Installs under `~/.local/bin`, `~/.config/vitals` and `~/.local/state/vitals/` (`0600`), reads world-readable `/proc` files and makes outbound HTTPS requests. Starts as a systemd **user** service when available, otherwise in the background. |
+| Optional system-wide install with `sudo` on a systemd host | Only for that install step | Writes `/usr/local/bin`, `/etc/vitals`, a systemd system unit, and creates an unprivileged `vitals` system user. The agent service runs as `vitals`, not as root. |
 | Binding port 80/443 on the hub directly | Yes / capability | Not needed: keep the hub on `8080` behind Coolify/Traefik or another reverse proxy. |
 
 Without root, everything works the same except: if your kernel mounts `/proc` with `hidepid=2`, the agent only sees its own processes in the top-process lists; and Android/Termux restricts parts of `/proc` (those metrics report `0` while memory, disk and readable process data still arrive). On Android the agent may show CPU as `0%` if `/proc/stat` is blocked by SELinux.
@@ -152,7 +152,7 @@ Vitals is a single container with one persistent directory. **Use the Dockerfile
 6. Set your **Domain** (for example `https://vitals.example.com`) and enable HTTPS. Traefik handles certificates. The hub sends HSTS whenever it sees an HTTPS request (direct TLS or trusted proxy header).
 7. Set the **Health Check** path to `/healthz` (the image also has a `HEALTHCHECK` on `$PORT`).
 8. **Deploy**, open your domain and sign in with `ADMIN_PASSWORD`.
-9. Click **Add machine**, enter a name, choose Linux or Termux, copy the key and run the generated command on the machine. The agent only makes outbound requests; **no extra ports need to be open** on the hub.
+9. Click **Add machine**, enter a name, copy the key and run the generated command on the machine (no `sudo` needed). The agent only makes outbound requests; **no extra ports need to be open** on the hub.
 
 Notes for Coolify:
 
@@ -170,66 +170,71 @@ Notes for Coolify:
 
 The recommended flow is entirely in the dashboard:
 
-1. **Add machine** → enter a name → pick **Linux server** or **Android · Termux** → **Create install command**.
-2. Copy the machine's **enrollment key** (shown once) and the **install command** (which contains no key).
+1. **Add machine** → enter a name → **Create install command**.
+2. Copy the machine's **enrollment key** (shown once) and the **install command** (which contains no key and needs no `sudo`).
 3. Run the command on the machine and paste the key when the installer prompts.
 4. The machine appears as **Waiting** immediately, then turns **Online** after its first report (usually a second or two).
 
 If you close the dialog before installing, or need to reinstall/re-key a machine, open the machine page and click **Generate install command** (also available as **Generate new install command** in the Edit dialog). That replaces the key, revokes the current agent token, and returns the machine to Waiting.
 
-### Linux server (root + systemd, optional)
+### Install the agent (Linux and Termux, no sudo)
 
 ```bash
-curl -fsSL https://vitals.example.com/install.sh | sudo sh -s -- https://vitals.example.com
+curl -fsSL https://vitals.example.com/install.sh | sh -s -- https://vitals.example.com
 # → Enrollment key for this machine:  (paste the key from the dashboard; input is hidden)
 ```
+
+The same command works on Linux servers, VMs, containers and Android/Termux, on x86_64 (`amd64`), aarch64 (`arm64`) and armv7. **No sudo is needed.** It installs under your own account and starts the agent:
+
+- binary: `~/.local/bin/vitals-agent` (`0755`, replaced atomically)
+- config: `~/.config/vitals/agent.conf` (`0600`)
+- state: `~/.local/state/vitals/agent.json` (`0600` after enrollment)
+- download temp: `~/.cache/vitals/` (honors `TMPDIR`/`XDG_CACHE_HOME`; override with `VITALS_TMPDIR`), so a small or full `/tmp` does not break installs
 
 The installer:
 
 - accepts `https://` hubs; plain `http://` is only allowed for a loopback test hub (or with an explicit `VITALS_ALLOW_INSECURE=1` warning);
 - detects x86_64 (`amd64`), aarch64 (`arm64`) or armv7 (`armv7`);
 - downloads the matching agent from your hub and verifies it against the hub's SHA-256 manifest;
-- installs `/usr/local/bin/vitals-agent` (root-owned, `0755`);
-- creates an unprivileged system user/group **`vitals`** (no login shell, no home) and runs the agent as that user — **the service does not run as root**;
-- writes `/etc/vitals/agent.conf` (`root:vitals`, mode `0640`) containing the hub URL, the single-use enrollment key, and the state path;
 - clears any old state file, so re-running with a fresh key re-enrolls cleanly;
-- creates and starts `vitals-agent.service` with `Restart=always`, `RestartSec=10`, `RestartPreventExitStatus=3`, `StateDirectory=vitals`, `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, `PrivateDevices=true`, empty capability sets, `NoNewPrivileges=true` and other systemd hardening;
-- keeps the issued device token in `/var/lib/vitals/agent.json` (owned by `vitals`, mode `0600`).
+- replaces the binary atomically, so re-running while the agent is running works;
+- **starts the agent automatically**:
+  - **Linux with a reachable systemd user manager:** writes `~/.config/systemd/user/vitals-agent.service`, enables it and starts it with `Restart=always`, `RestartSec=10`, `RestartPreventExitStatus=3` and `NoNewPrivileges=true`. It also tries `loginctl enable-linger "$USER"` so the service keeps running after logout and starts at boot; if that could not be enabled, the installer prints the command to run. Logs: `journalctl --user -u vitals-agent -f`.
+  - **Termux, containers or minimal systems without user systemd:** starts the agent in the background (detached from the terminal, no `nohup` utility required), writing a pid file (`~/.local/state/vitals/agent.pid`) and log (`~/.local/state/vitals/agent.log`). Logs: `tail -f ~/.local/state/vitals/agent.log`; stop with `kill "$(cat ~/.local/state/vitals/agent.pid)"`.
+
+Re-running the install command replaces the binary/config/unit and restarts the agent. Because enrollment keys are single-use, generate a new install command in the dashboard first. Set `VITALS_NO_START=1` to install files without starting the agent, or `VITALS_USER_INSTALL=1` to force a per-user install even when running as root on a systemd host.
 
 For non-interactive automation, pass the one-time key in the environment (visible to local processes/shell history, so prefer the prompt):
+
+```bash
+curl -fsSL https://vitals.example.com/install.sh | \
+  env VITALS_KEY='<one-time key>' sh -s -- https://vitals.example.com
+```
+
+### Optional system-wide install (root + systemd)
+
+Only needed if you specifically want a system service in `/usr/local/bin` and `/etc/vitals`. Run the same installer as root on a systemd host:
+
+```bash
+curl -fsSL https://vitals.example.com/install.sh | sudo sh -s -- https://vitals.example.com
+```
+
+It installs `/usr/local/bin/vitals-agent` (root-owned, `0755`), creates an unprivileged system user/group **`vitals`** (no login shell, no home), writes `/etc/vitals/agent.conf` (`root:vitals`, `0640`), clears old state, and creates/starts `vitals-agent.service` running as the `vitals` user — **the service does not run as root**. The unit uses `Restart=always`, `RestartSec=10`, `RestartPreventExitStatus=3`, `StateDirectory=vitals`, `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, `PrivateDevices=true`, empty capability sets and `NoNewPrivileges=true`. The device token lives in `/var/lib/vitals/agent.json` (`vitals:vitals`, `0600`).
+
+For non-interactive automation:
 
 ```bash
 curl -fsSL https://vitals.example.com/install.sh | \
   sudo env VITALS_KEY='<one-time key>' sh -s -- https://vitals.example.com
 ```
 
-Useful commands:
+Useful commands: `journalctl -u vitals-agent -f`, `sudo systemctl status vitals-agent`.
 
-```bash
-journalctl -u vitals-agent -f
-sudo systemctl status vitals-agent
-```
+If you are root in an environment **without systemd** (container, chroot/proot, minimal image, Termux), the installer automatically uses the per-user layout under `$HOME` instead of failing.
 
-Re-running the install command replaces the binary/config/unit and restarts the service. Because enrollment keys are single-use, generate a new install command in the dashboard first; the installer removes the old state file and enrolls with the new key.
+### Termux notes
 
-### Android phone with Termux
-
-Use Termux from F-Droid or GitHub (the Play Store build is outdated):
-
-```bash
-pkg update && pkg install curl
-curl -fsSL https://vitals.example.com/install.sh | sh -s -- https://vitals.example.com
-# → Enrollment key for this machine:  (paste the key from the dashboard; input is hidden)
-```
-
-Without root the installer uses a per-user layout:
-
-- binary: `~/.local/bin/vitals-agent`
-- config: `~/.config/vitals/agent.conf` (mode `600`)
-- state: `~/.local/state/vitals/agent.json` (mode `600`)
-- it clears any old state and prints the exact command to run in the foreground.
-
-To keep it running in the background with `termux-services`:
+Use Termux from F-Droid or GitHub (the Play Store build is outdated), then `pkg update && pkg install curl` and run the same no-sudo install command above. Without systemd the installer starts the agent in the background; for reliable 24/7 reporting, disable Android battery optimisation for Termux and run `termux-wake-lock`. To start on boot, use `termux-services` or `Termux:Boot` with the command printed by the installer:
 
 ```bash
 pkg install termux-services
@@ -243,9 +248,9 @@ sv-enable vitals
 sv up vitals
 ```
 
-(If you installed with custom `XDG_CONFIG_HOME`/`XDG_STATE_HOME`, use the paths printed by the installer in that run file.)
+(If you installed with custom `XDG_CONFIG_HOME`/`XDG_STATE_HOME`, use the paths printed by the installer in the run file. Stop any background-started copy first: `kill "$(cat ~/.local/state/vitals/agent.pid)"`.)
 
-For reliable 24/7 reporting, disable Android battery optimisation for Termux, run `termux-wake-lock`, and expect restrictions: on many Android versions `/proc/stat`, `/proc/uptime` and other processes' `/proc/<pid>/stat` are hidden by SELinux. The agent degrades gracefully — unreadable sources report `0`, while memory, disk and readable Termux processes still arrive. False offline periods are possible if Android freezes Termux.
+On many Android versions `/proc/stat`, `/proc/uptime` and other processes' `/proc/<pid>/stat` are hidden by SELinux. The agent degrades gracefully — unreadable sources report `0`, while memory, disk and readable Termux processes still arrive. False offline periods are possible if Android freezes Termux.
 
 ### Manual install (rootless Linux)
 
@@ -283,31 +288,42 @@ Precedence is **flags > environment > config file**. A single-use key that has a
 
 ### Agent exit codes and re-enrolling
 
-- Exit code `3` means an operator must act: the device token was rejected (machine removed or re-keyed), or enrollment was refused (used/invalid key, wrong URL). Systemd is configured with `RestartPreventExitStatus=3`, so it does not spin in a restart loop.
-- To re-enroll, click **Generate install command** on the machine page and run the newly generated installer command on the machine. The installer replaces the config, removes the old state file, and restarts the service. From the CLI without the installer:
+- Exit code `3` means an operator must act: the device token was rejected (machine removed or re-keyed), or enrollment was refused (used/invalid key, wrong URL). Both the system and user systemd units set `RestartPreventExitStatus=3`, so they do not spin in a restart loop; a background-started agent simply exits and the installer reports the log tail.
+- To re-enroll, click **Generate install command** on the machine page and run the newly generated installer command on the machine. The installer replaces the binary/config/unit, removes the old state file, and restarts the agent. From the CLI without the installer:
   ```bash
+  # per-user systemd service
+  rm -f ~/.local/state/vitals/agent.json
+  systemctl --user restart vitals-agent   # after updating ~/.config/vitals/agent.conf
+  # optional system-wide service
   sudo rm -f /var/lib/vitals/agent.json
-  sudo systemctl restart vitals-agent   # after updating /etc/vitals/agent.conf with the new key
+  sudo systemctl restart vitals-agent     # after updating /etc/vitals/agent.conf
   ```
 - Removing a machine in the dashboard deletes its history and revokes its token immediately. A machine cannot re-enroll with its old key; you must generate a new install command.
 
 ### Uninstall an agent
 
 ```bash
-# systemd installs
+# per-user systemd service (default install)
+systemctl --user disable --now vitals-agent 2>/dev/null || true
+rm -f ~/.config/systemd/user/vitals-agent.service
+systemctl --user daemon-reload
+
+# background install (Termux or systems without a user systemd manager)
+kill "$(cat ~/.local/state/vitals/agent.pid 2>/dev/null)" 2>/dev/null || true
+
+# Termux services, if you set one up
+sv-disable vitals 2>/dev/null || true
+rm -rf "$PREFIX/var/service/vitals"
+
+# files shared by any per-user install
+rm -rf ~/.local/bin/vitals-agent ~/.config/vitals ~/.local/state/vitals ~/.cache/vitals
+
+# optional system-wide install
 sudo systemctl disable --now vitals-agent
 sudo rm -f /etc/systemd/system/vitals-agent.service /etc/vitals/agent.conf /usr/local/bin/vitals-agent
 sudo rm -rf /etc/vitals /var/lib/vitals
 sudo systemctl daemon-reload
 # optionally remove the service user: sudo userdel vitals; sudo groupdel vitals
-
-# Termux
-sv-disable vitals 2>/dev/null || true
-rm -rf "$PREFIX/var/service/vitals" ~/.local/bin/vitals-agent ~/.config/vitals ~/.local/state/vitals
-
-# generic per-user Linux install
-pkill -f "$HOME/.local/bin/vitals-agent" 2>/dev/null || true
-rm -rf ~/.local/bin/vitals-agent ~/.config/vitals ~/.local/state/vitals
 ```
 
 Then remove the machine in the dashboard if you no longer want its history.
