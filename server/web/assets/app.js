@@ -165,6 +165,23 @@ function intervalShort(s) {
   return `${Math.floor(s / 60)}m ${s % 60}s`;
 }
 
+// Retention uses 0 for Forever, null/undefined for "inherit the global default".
+function retentionLabel(days) {
+  const n = Number(days);
+  if (!Number.isFinite(n)) return '—';
+  if (n === 0) return 'Forever';
+  return `${n} day${n === 1 ? '' : 's'}`;
+}
+
+function retentionHintText(days) {
+  const n = Number(days);
+  if (n === 0) {
+    return 'Reports are never deleted automatically — history is kept forever until you choose a finite limit or remove the machine.';
+  }
+  const mb = Math.max(1, Math.round((50 * n) / 30));
+  return `Older reports are deleted automatically. Four machines reporting every 30 seconds use about ${mb} MB for ${retentionLabel(n)}.`;
+}
+
 function fmtDate(ts) {
   if (!ts) return '—';
   try {
@@ -1023,6 +1040,8 @@ function renderDevicePage() {
   const procTabs = `<div class="seg seg-sm" role="tablist" aria-label="Process ordering"><button type="button" class="${state.procTab === 'cpu' ? 'active' : ''}" data-action="proc-tab" data-tab="cpu" role="tab" aria-selected="${state.procTab === 'cpu'}">By CPU</button><button type="button" class="${state.procTab === 'mem' ? 'active' : ''}" data-action="proc-tab" data-tab="mem" role="tab" aria-selected="${state.procTab === 'mem'}">By memory</button></div>`;
 
   const intervalTag = d.interval_override != null ? '<span class="info-tag custom">custom</span>' : '<span class="info-tag">fleet default</span>';
+  const retentionTag = d.retention_override != null ? '<span class="info-tag custom">custom</span>' : '<span class="info-tag">fleet default</span>';
+  const retentionText = retentionLabel(d.retention_days);
   const infoRows = [
     ['Hostname', esc(d.hostname || '—'), true],
     ['Operating system', esc(d.os || '—'), false],
@@ -1034,6 +1053,7 @@ function renderDevicePage() {
     ['Last IP', esc(d.last_ip || '—'), true],
     ['Enrolled', esc(fmtDate(d.created_at)), false],
     ['Check-in interval', `Every ${secWords(d.interval_seconds)} ${intervalTag}`, false],
+    ['History kept', `${esc(retentionText)} ${retentionTag}`, false],
   ]
     .map(([k, v, mono]) => `<div class="info-row"><dt>${k}</dt><dd${mono ? ' class="mono"' : ''}>${v}</dd></div>`)
     .join('');
@@ -1113,7 +1133,8 @@ function renderSettings() {
   if (!view || !s) return;
   document.title = 'Settings · Vitals';
   const missesOptions = uniqueSorted([2, 3, 4, 5, 6, 8, 10, s.offline_after_misses]);
-  const retentionOptions = uniqueSorted([7, 14, 30, 60, 90, 180, 365, s.retention_days]);
+  // 0 is Forever; finite presets keep the existing options and any saved value.
+  const retentionOptions = uniqueSorted([0, 7, 14, 30, 60, 90, 180, 365, s.retention_days]);
   const presets = [
     [10, '10s'],
     [30, '30s'],
@@ -1172,11 +1193,11 @@ function renderSettings() {
         <div class="field-row">
           <div class="field-copy">
             <label class="field-title" for="retention-select">Keep history for</label>
-            <p>Older reports are deleted automatically. Four machines reporting every 30 seconds use about 50 MB for 30 days.</p>
+            <p id="retention-hint">${esc(retentionHintText(s.retention_days))}</p>
           </div>
           <div class="field-control">
             <div class="select-wrap">
-              <select id="retention-select">${retentionOptions.map((v) => `<option value="${v}"${v === s.retention_days ? ' selected' : ''}>${v} day${v === 1 ? '' : 's'}</option>`).join('')}</select>
+              <select id="retention-select">${retentionOptions.map((v) => `<option value="${v}"${v === s.retention_days ? ' selected' : ''}>${esc(retentionLabel(v))}</option>`).join('')}</select>
               ${icon('chevronDown', 'icon-xs')}
             </div>
           </div>
@@ -1232,6 +1253,8 @@ function updateSettingsFormState() {
   const valid = /^\d+$/.test(raw) && Number.isInteger(interval) && interval >= 5 && interval <= 3600;
   const misses = Number(missesSel.value);
   const retention = Number(retentionSel.value);
+  const retentionHint = document.getElementById('retention-hint');
+  if (retentionHint) retentionHint.textContent = retentionHintText(retention);
   const wrap = document.getElementById('interval-wrap');
   const err = document.getElementById('interval-error');
   wrap.classList.toggle('invalid', !valid);
@@ -1776,12 +1799,18 @@ function openEditDeviceModal() {
   const d = data.device;
   const fleetInterval = (data.settings && data.settings.interval_seconds) || (state.settings && state.settings.interval_seconds) || 30;
   const isCustom = d.interval_override != null;
-  state.editModal = { device: d, fleetInterval };
+  const globalRetention = data.settings && typeof data.settings.retention_days === 'number'
+    ? data.settings.retention_days
+    : (state.settings && typeof state.settings.retention_days === 'number' ? state.settings.retention_days : 30);
+  const hasRetentionOverride = d.retention_override != null;
+  const currentRetention = hasRetentionOverride ? d.retention_override : globalRetention;
+  const retentionOptions = uniqueSorted([0, 7, 14, 30, 60, 90, 180, 365, globalRetention, currentRetention]);
+  state.editModal = { device: d, fleetInterval, globalRetention };
   const presets = [10, 30, 60, 300];
   openModal(`
   <div class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="edit-title">
     <div class="modal-head">
-      <div><h2 class="modal-title" id="edit-title">Edit machine</h2><p class="modal-desc">Rename this machine or give it its own check-in interval.</p></div>
+      <div><h2 class="modal-title" id="edit-title">Edit machine</h2><p class="modal-desc">Rename this machine or give it its own check-in interval and history retention.</p></div>
       <button type="button" class="modal-close" data-action="close-modal" aria-label="Close">${icon('x', 'icon-sm')}</button>
     </div>
     <form id="edit-device-form" class="edit-form" novalidate>
@@ -1806,11 +1835,32 @@ function openEditDeviceModal() {
         <div class="input-wrap"><input id="edit-interval" type="number" inputmode="numeric" min="5" max="3600" step="1" value="${isCustom ? d.interval_override : fleetInterval}" aria-label="Custom interval in seconds"><span class="input-suffix">seconds</span></div>
         <div class="preset-row">${presets.map((v) => `<button type="button" class="preset" data-action="preset-edit-interval" data-value="${v}">${intervalShort(v)}</button>`).join('')}</div>
       </div>
+      <p class="edit-section-label">History retention</p>
+      <div class="choice-group">
+        <label class="choice-card">
+          <input type="radio" name="retention-mode" value="default"${!hasRetentionOverride ? ' checked' : ''}>
+          <span class="choice-radio"></span>
+          <span class="choice-text"><strong>Use global default</strong><span>Currently ${esc(retentionLabel(globalRetention))}. Follows future changes you make in Settings.</span></span>
+        </label>
+        <label class="choice-card">
+          <input type="radio" name="retention-mode" value="custom"${hasRetentionOverride ? ' checked' : ''}>
+          <span class="choice-radio"></span>
+          <span class="choice-text"><strong>Custom retention</strong><span>Just for this machine. Choose Forever to never delete its reports.</span></span>
+        </label>
+      </div>
+      <div class="custom-interval custom-retention${hasRetentionOverride ? '' : ' is-disabled'}" id="custom-retention">
+        <div class="select-wrap">
+          <select id="edit-retention" aria-label="History retention for this machine"${hasRetentionOverride ? '' : ' disabled'}>
+            ${retentionOptions.map((v) => `<option value="${v}"${v === currentRetention ? ' selected' : ''}>${esc(retentionLabel(v))}</option>`).join('')}
+          </select>
+          ${icon('chevronDown', 'icon-xs')}
+        </div>
+      </div>
       <p class="edit-section-label">Install command</p>
       <p class="field-hint">Generate a new single-use key and command for this machine. This revokes its current agent token and returns it to “Waiting” until the agent is reinstalled with the new command.</p>
       <button type="button" class="btn btn-secondary btn-sm edit-install-btn" data-action="install-command-existing" data-device-id="${esc(d.id)}">${icon('terminal', 'icon-xs')} Generate new install command</button>
       <p class="field-error" id="edit-error"></p>
-      <p class="field-hint">Interval changes take effect at the machine's next check-in. No restart is needed on the machine.</p>
+      <p class="field-hint">Interval changes take effect at the machine's next check-in. Retention changes apply at the next cleanup.</p>
       <div class="modal-foot">
         <button type="button" class="btn btn-secondary btn-sm" data-action="close-modal">Cancel</button>
         <button type="submit" class="btn btn-primary btn-sm" id="edit-save">${icon('check', 'icon-sm')} Save changes</button>
@@ -1818,6 +1868,7 @@ function openEditDeviceModal() {
     </form>
   </div>`);
   updateEditIntervalUI();
+  updateEditRetentionUI();
 }
 
 function updateEditIntervalUI() {
@@ -1834,6 +1885,18 @@ function updateEditIntervalUI() {
   box.querySelectorAll('.preset').forEach((b) => {
     b.classList.toggle('active', custom && Number(b.dataset.value) === val);
   });
+}
+
+function updateEditRetentionUI() {
+  const form = document.getElementById('edit-device-form');
+  if (!form) return;
+  const selected = form.querySelector('input[name="retention-mode"]:checked');
+  const custom = selected && selected.value === 'custom';
+  const box = document.getElementById('custom-retention');
+  const select = document.getElementById('edit-retention');
+  if (!box || !select) return;
+  box.classList.toggle('is-disabled', !custom);
+  select.disabled = !custom;
 }
 
 async function submitEditDevice(form) {
@@ -1867,7 +1930,20 @@ async function submitEditDevice(form) {
     }
     override = v;
   }
-  const body = { name, interval_override: override };
+  const retentionSelected = form.querySelector('input[name="retention-mode"]:checked');
+  const retentionMode = retentionSelected ? retentionSelected.value : 'default';
+  let retentionOverride = null;
+  if (retentionMode === 'custom') {
+    const retentionSel = form.querySelector('#edit-retention');
+    const v = Number(retentionSel ? retentionSel.value : NaN);
+    if (!Number.isInteger(v) || v < 0 || v > 365) {
+      showErr('History retention must be Forever or a whole number of days from 1 to 365.');
+      if (retentionSel) retentionSel.focus();
+      return;
+    }
+    retentionOverride = v;
+  }
+  const body = { name, interval_override: override, retention_override: retentionOverride };
   const original = btn.innerHTML;
   btn.disabled = true;
   btn.innerHTML = '<span>Saving…</span>';
@@ -1878,7 +1954,7 @@ async function submitEditDevice(form) {
     closeModal();
     if (state.route.name === 'device') renderDevicePage();
     refreshSidebarQuiet();
-    showToast('Machine updated. Interval changes apply at its next check-in.');
+    showToast('Machine updated. Interval changes apply at its next check-in; retention applies at the next cleanup.');
   } catch (err) {
     if (err.status === 401) return;
     btn.disabled = false;
@@ -2263,8 +2339,12 @@ document.addEventListener('change', (ev) => {
     updateSettingsFormState();
   } else if (t.name === 'interval-mode') {
     updateEditIntervalUI();
+  } else if (t.name === 'retention-mode') {
+    updateEditRetentionUI();
   } else if (t.id === 'edit-interval') {
     updateEditIntervalUI();
+  } else if (t.id === 'edit-retention') {
+    updateEditRetentionUI();
   }
 });
 

@@ -37,6 +37,8 @@ type DeviceView struct {
 	IntervalSeconds     int     `json:"interval_seconds"`
 	IntervalOverride    *int    `json:"interval_override"`
 	OfflineAfterSeconds int64   `json:"offline_after_seconds"`
+	RetentionDays       int     `json:"retention_days"`
+	RetentionOverride   *int    `json:"retention_override"`
 	Latest              *Report `json:"latest"`
 	Spark               *Spark  `json:"spark,omitempty"`
 }
@@ -96,6 +98,8 @@ func (s *Server) viewForDevice(r *http.Request, dev Device, settings Settings, n
 		IntervalSeconds:     eff,
 		IntervalOverride:    dev.IntervalOverride,
 		OfflineAfterSeconds: int64(eff) * int64(settings.OfflineAfterMisses),
+		RetentionDays:       effectiveRetentionDays(dev, settings),
+		RetentionOverride:   dev.RetentionOverride,
 		Latest:              latest,
 	}
 	return view, nil
@@ -272,12 +276,14 @@ func (s *Server) handleDeviceGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := s.now().Unix()
+	effectiveRetention := effectiveRetentionDays(*dev, settings)
 	q := r.URL.Query()
 	var rangeLabel string
 	var since, until int64
 
 	// A zoomed window uses ?from=<unix>&to=<unix>. Otherwise ?range=<key>
-	// selects a preset; presets longer than the retention window are clamped.
+	// selects a preset; presets longer than the machine's effective retention
+	// window are clamped.
 	if q.Has("from") || q.Has("to") {
 		fromRaw, toRaw := q.Get("from"), q.Get("to")
 		if fromRaw == "" || toRaw == "" {
@@ -291,7 +297,7 @@ func (s *Server) handleDeviceGet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var ok bool
-		since, until, ok = resolveCustomRange(from, to, settings.RetentionDays, now)
+		since, until, ok = resolveCustomRange(from, to, effectiveRetention, now)
 		if !ok {
 			writeError(w, http.StatusBadRequest, "Selected window is outside the retention period.")
 			return
@@ -302,7 +308,7 @@ func (s *Server) handleDeviceGet(w http.ResponseWriter, r *http.Request) {
 		if rangeKey == "" {
 			rangeKey = "1h"
 		}
-		label, start, end, ok := resolveRange(rangeKey, settings.RetentionDays, now)
+		label, start, end, ok := resolveRange(rangeKey, effectiveRetention, now)
 		if !ok {
 			writeError(w, http.StatusBadRequest, "range must be 15m, 1h, 6h, 24h or 1d through 365d.")
 			return
@@ -328,7 +334,7 @@ func (s *Server) handleDeviceGet(w http.ResponseWriter, r *http.Request) {
 		Settings:   settings,
 		Device:     view,
 		Series:     series,
-		Ranges:     availableRanges(settings.RetentionDays),
+		Ranges:     availableRanges(effectiveRetention),
 	})
 }
 
@@ -357,8 +363,9 @@ func validateDeviceName(raw string) (string, error) {
 
 func (s *Server) handleDevicePatch(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name             *string         `json:"name"`
-		IntervalOverride json.RawMessage `json:"interval_override"`
+		Name              *string         `json:"name"`
+		IntervalOverride  json.RawMessage `json:"interval_override"`
+		RetentionOverride json.RawMessage `json:"retention_override"`
 	}
 	if err := readJSON(w, r, &req, 8<<10); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid request body.")
@@ -387,12 +394,26 @@ func (s *Server) handleDevicePatch(w http.ResponseWriter, r *http.Request) {
 		}
 		override = &v
 	}
-	if name == nil && !intervalSet {
+	retentionSet := len(req.RetentionOverride) > 0
+	var retentionOverride *int
+	if retentionSet && strings.TrimSpace(string(req.RetentionOverride)) != "null" {
+		var v int
+		if err := json.Unmarshal(req.RetentionOverride, &v); err != nil {
+			writeError(w, http.StatusBadRequest, "retention_override must be a whole number of days (0 for forever) or null.")
+			return
+		}
+		if !validRetentionDays(v) {
+			writeError(w, http.StatusBadRequest, "retention_override must be 0 (forever), 1 to 365 days, or null to use the global default.")
+			return
+		}
+		retentionOverride = &v
+	}
+	if name == nil && !intervalSet && !retentionSet {
 		writeError(w, http.StatusBadRequest, "Nothing to update.")
 		return
 	}
 	ctx := r.Context()
-	dev, err := s.store.UpdateDevice(ctx, r.PathValue("id"), name, intervalSet, override)
+	dev, err := s.store.UpdateDevice(ctx, r.PathValue("id"), name, intervalSet, override, retentionSet, retentionOverride)
 	if errors.Is(err, ErrNotFound) {
 		writeError(w, http.StatusNotFound, "Machine not found.")
 		return
@@ -481,8 +502,8 @@ func (s *Server) handleSettingsPatch(w http.ResponseWriter, r *http.Request) {
 		settings.OfflineAfterMisses = *req.OfflineAfterMisses
 	}
 	if req.RetentionDays != nil {
-		if *req.RetentionDays < 1 || *req.RetentionDays > 365 {
-			writeError(w, http.StatusBadRequest, "History retention must be between 1 and 365 days.")
+		if !validRetentionDays(*req.RetentionDays) {
+			writeError(w, http.StatusBadRequest, "History retention must be 1 to 365 days, or 0 for forever.")
 			return
 		}
 		settings.RetentionDays = *req.RetentionDays

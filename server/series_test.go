@@ -372,8 +372,17 @@ PRAGMA user_version = 1;`
 	if st, err := store.GetSettings(context.Background()); err != nil || st.IntervalSeconds != 30 {
 		t.Fatalf("GetSettings after migrate: %v, %+v", err, st)
 	}
-	if devs, err := store.ListDevices(context.Background()); err != nil || len(devs) != 1 {
+	devs, err := store.ListDevices(context.Background())
+	if err != nil || len(devs) != 1 {
 		t.Fatalf("ListDevices after migrate: %v, %+v", err, devs)
+	}
+	if devs[0].RetentionOverride != nil {
+		t.Fatalf("v1 device should inherit global retention after migrate, got %v", *devs[0].RetentionOverride)
+	}
+	var hasRetention int
+	_ = store.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('devices') WHERE name = 'retention_override'`).Scan(&hasRetention)
+	if hasRetention != 1 {
+		t.Fatalf("retention_override column missing after v1 migration")
 	}
 }
 
@@ -433,16 +442,21 @@ func TestMigrateFromV2Variants(t *testing.T) {
 				t.Fatalf("openStore migrate: %v", err)
 			}
 			defer store.Close()
-			var version, hasEnroll, oldCount, newCount, hasSessions int
+			var version, hasEnroll, hasRetention, oldCount, newCount, hasSessions int
 			if err := store.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != schemaVersion {
 				t.Fatalf("user_version = %d (err %v), want %d", version, err, schemaVersion)
 			}
 			_ = store.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('devices') WHERE name = 'enroll_key_hash'`).Scan(&hasEnroll)
+			_ = store.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('devices') WHERE name = 'retention_override'`).Scan(&hasRetention)
 			_ = store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_reports_device_ts'`).Scan(&oldCount)
 			_ = store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_reports_device_ts_metrics'`).Scan(&newCount)
 			_ = store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sessions'`).Scan(&hasSessions)
-			if hasEnroll != 1 || oldCount != 0 || newCount != 1 || hasSessions != 1 {
-				t.Fatalf("v2 migration incomplete: enroll=%d oldIndex=%d newIndex=%d sessions=%d", hasEnroll, oldCount, newCount, hasSessions)
+			if hasEnroll != 1 || hasRetention != 1 || oldCount != 0 || newCount != 1 || hasSessions != 1 {
+				t.Fatalf("v2 migration incomplete: enroll=%d retention=%d oldIndex=%d newIndex=%d sessions=%d", hasEnroll, hasRetention, oldCount, newCount, hasSessions)
+			}
+			dev, err := store.GetDevice(context.Background(), "v2device00000001")
+			if err != nil || dev.RetentionOverride != nil {
+				t.Fatalf("v2 device should inherit global retention: %+v %v", dev, err)
 			}
 			if err := store.CreateSession(context.Background(), hashToken("v2-session-token"), "fp", 3000, 4000); err != nil {
 				t.Fatalf("CreateSession after migration: %v", err)
