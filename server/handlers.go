@@ -519,7 +519,7 @@ func (s *Server) handleSettingsPatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	if !sameOriginRequest(r) {
+	if !sameOriginRequest(r, s.auth.TrustsProxy(r)) {
 		writeError(w, http.StatusForbidden, "Cross-origin request rejected.")
 		return
 	}
@@ -576,7 +576,7 @@ func humanWait(d time.Duration) string {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if !sameOriginRequest(r) {
+	if !sameOriginRequest(r, s.auth.TrustsProxy(r)) {
 		writeError(w, http.StatusForbidden, "Cross-origin request rejected.")
 		return
 	}
@@ -608,12 +608,47 @@ func bearerToken(r *http.Request) string {
 	return strings.TrimSpace(parts[1])
 }
 
-func truncateRunes(s string, max int) string {
-	if utf8.RuneCountInString(s) <= max {
-		return s
+// cleanText normalizes free-form text supplied by an agent (hostnames, OS and
+// kernel strings, agent versions, process names) before it is stored and
+// rendered by the dashboard. Invalid UTF-8 is replaced, control characters and
+// Unicode format characters (bidi overrides, zero-width joiners, line and
+// paragraph separators) are dropped, whitespace runs collapse to single
+// spaces, and the result is truncated to max runes. Machine names are
+// validated separately by validateDeviceName; this keeps the other
+// agent-controlled metadata from spoofing or distorting the UI.
+func cleanText(raw string, max int) string {
+	if !utf8.ValidString(raw) {
+		raw = strings.ToValidUTF8(raw, "\uFFFD")
 	}
-	r := []rune(s)
-	return string(r[:max])
+	var b strings.Builder
+	if len(raw) < 256 {
+		b.Grow(len(raw))
+	}
+	pendingSpace := false
+	for _, r := range raw {
+		switch {
+		case unicode.IsSpace(r):
+			// Newlines, tabs and other (including Unicode line/paragraph)
+			// separators collapse to a single word boundary.
+			pendingSpace = true
+		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r):
+			// Drop other control and format characters (NUL, ESC, bidi
+			// overrides, zero-width joiners, ...) entirely.
+		default:
+			if pendingSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+			}
+			pendingSpace = false
+			b.WriteRune(r)
+		}
+	}
+	out := b.String()
+	if max > 0 {
+		if runes := []rune(out); len(runes) > max {
+			out = strings.TrimSpace(string(runes[:max]))
+		}
+	}
+	return out
 }
 
 func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
@@ -654,11 +689,11 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	token := base64.RawURLEncoding.EncodeToString(tokenBytes)
 	bound, err := s.store.BindDevice(ctx, dev.ID, EnrollMeta{
 		TokenHash:    hashToken(token),
-		Hostname:     truncateRunes(strings.TrimSpace(req.Hostname), 128),
-		OS:           truncateRunes(strings.TrimSpace(req.OS), 128),
-		Kernel:       truncateRunes(strings.TrimSpace(req.Kernel), 128),
-		Arch:         truncateRunes(strings.TrimSpace(req.Arch), 32),
-		AgentVersion: truncateRunes(strings.TrimSpace(req.AgentVersion), 32),
+		Hostname:     cleanText(req.Hostname, 128),
+		OS:           cleanText(req.OS, 128),
+		Kernel:       cleanText(req.Kernel, 128),
+		Arch:         cleanText(req.Arch, 32),
+		AgentVersion: cleanText(req.AgentVersion, 32),
 		LastIP:       s.requestIP(r),
 	})
 	if errors.Is(err, ErrNotFound) {
@@ -698,7 +733,7 @@ func sanitizeProcesses(in []Process) []Process {
 		if len(out) >= 8 {
 			break
 		}
-		name := strings.TrimSpace(p.Name)
+		name := cleanText(p.Name, 64)
 		if name == "" || p.PID <= 0 || p.PID > 1<<30 {
 			continue
 		}
@@ -708,7 +743,7 @@ func sanitizeProcesses(in []Process) []Process {
 		if p.Mem < 0 {
 			p.Mem = 0
 		}
-		p.Name = truncateRunes(name, 64)
+		p.Name = name
 		p.CPU = round2(p.CPU)
 		out = append(out, p)
 	}
@@ -792,7 +827,7 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusTooManyRequests, "Too many reports; slow down.")
 		return
 	}
-	if err := s.store.SaveReport(ctx, dev.ID, s.requestIP(r), truncateRunes(strings.TrimSpace(in.AgentVersion), 32), in, now); err != nil {
+	if err := s.store.SaveReport(ctx, dev.ID, s.requestIP(r), cleanText(in.AgentVersion, 32), in, now); err != nil {
 		s.logger.Error("report: save", "device", dev.ID, "err", err)
 		writeError(w, http.StatusInternalServerError, "Could not save report.")
 		return
