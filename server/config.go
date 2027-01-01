@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // Config holds the hub's runtime configuration. Everything is set through
@@ -79,6 +80,24 @@ func isPlaceholderSecret(s string) bool {
 	switch v {
 	case "password", "admin", "admin123", "password123", "secret", "letmein":
 		return true
+	}
+	// Reject obvious weak stems with only digits or punctuation appended
+	// (password1234, admin-2026, ...), while allowing real passphrases that
+	// contain more words after the stem.
+	for _, stem := range []string{"password", "passw0rd", "admin", "administrator", "letmein", "welcome", "qwerty", "secret", "vitals"} {
+		if !strings.HasPrefix(v, stem) {
+			continue
+		}
+		weak := true
+		for _, r := range v[len(stem):] {
+			if unicode.IsLetter(r) {
+				weak = false
+				break
+			}
+		}
+		if weak {
+			return true
+		}
 	}
 	return false
 }

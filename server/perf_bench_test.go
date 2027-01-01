@@ -32,11 +32,12 @@ const (
 )
 
 type benchFixture struct {
-	handler  http.Handler
-	srv      *Server
-	deviceID string
-	now      int64
-	cookie   string
+	handler     http.Handler
+	srv         *Server
+	deviceID    string
+	deviceToken string
+	now         int64
+	cookie      string
 }
 
 func benchDays() int {
@@ -167,8 +168,8 @@ func newBenchFixture(tb testing.TB) *benchFixture {
 	if err := store.db.QueryRow(`SELECT MAX(ts) FROM reports`).Scan(&maxTS); err != nil {
 		tb.Fatalf("read max ts: %v", err)
 	}
-	var deviceID string
-	if err := store.db.QueryRow(`SELECT id FROM devices ORDER BY name COLLATE NOCASE ASC LIMIT 1`).Scan(&deviceID); err != nil {
+	var deviceID, deviceToken string
+	if err := store.db.QueryRow(`SELECT id, token_hash FROM devices ORDER BY name COLLATE NOCASE ASC LIMIT 1`).Scan(&deviceID, &deviceToken); err != nil {
 		tb.Fatalf("read device id: %v", err)
 	}
 	clock := time.Unix(maxTS, 0)
@@ -176,7 +177,7 @@ func newBenchFixture(tb testing.TB) *benchFixture {
 	if err := store.CreateSession(context.Background(), hashToken(benchSessionToken), srv.auth.PasswordFingerprint(), maxTS, maxTS+86400); err != nil {
 		tb.Fatalf("create benchmark session: %v", err)
 	}
-	return &benchFixture{handler: srv.Handler(), srv: srv, deviceID: deviceID, now: maxTS, cookie: benchSessionToken}
+	return &benchFixture{handler: srv.Handler(), srv: srv, deviceID: deviceID, deviceToken: deviceToken, now: maxTS, cookie: benchSessionToken}
 }
 
 func benchAuthedRequest(fx *benchFixture, method, path string, body []byte) *http.Request {
@@ -347,7 +348,7 @@ func BenchmarkSaveReport(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if err := fx.srv.store.SaveReport(ctx, fx.deviceID, "10.0.4.12", "0.1.0", rep, now+int64(i)+1); err != nil {
+		if err := fx.srv.store.SaveReport(ctx, fx.deviceID, fx.deviceToken, "10.0.4.12", "0.1.0", rep, now+int64(i)+1); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -387,7 +388,7 @@ func BenchmarkConcurrentMixed(b *testing.B) {
 			req := benchAuthedRequest(fx, http.MethodGet, "/api/overview", nil)
 			for pb.Next() {
 				if seq.Add(1)%8 == 0 {
-					if err := fx.srv.store.SaveReport(ctx, fx.deviceID, "10.0.4.12", "0.1.0", rep, fx.now+seq.Load()); err != nil {
+					if err := fx.srv.store.SaveReport(ctx, fx.deviceID, fx.deviceToken, "10.0.4.12", "0.1.0", rep, fx.now+seq.Load()); err != nil {
 						b.Error(err)
 						return
 					}

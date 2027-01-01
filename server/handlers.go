@@ -533,7 +533,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	now := s.now()
 	ip := s.requestIP(r)
 	key := limiterKey(ip)
-	if ok, wait := s.auth.limiter.allow(key, now); !ok {
+	// Reserve the attempt before checking the password so concurrent requests
+	// cannot all slip past the failure limit before any failure is counted.
+	if ok, wait := s.auth.limiter.attempt(key, now); !ok {
 		secs := int(math.Ceil(wait.Seconds()))
 		if secs < 1 {
 			secs = 1
@@ -544,7 +546,6 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.auth.CheckPassword(req.Password) {
-		s.auth.limiter.fail(key, now)
 		s.logger.Warn("failed login", "ip", ip)
 		writeError(w, http.StatusUnauthorized, "Incorrect password.")
 		return
@@ -658,9 +659,10 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	keyHash := hashToken(key)
 	// The key identifies exactly one machine. A key issued for machine A can
 	// never enroll machine B or create a new machine.
-	dev, err := s.store.GetDeviceByEnrollKeyHash(ctx, hashToken(key))
+	dev, err := s.store.GetDeviceByEnrollKeyHash(ctx, keyHash)
 	if errors.Is(err, ErrNotFound) {
 		writeError(w, http.StatusUnauthorized, "Invalid enrollment key.")
 		return
@@ -687,7 +689,7 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := base64.RawURLEncoding.EncodeToString(tokenBytes)
-	bound, err := s.store.BindDevice(ctx, dev.ID, EnrollMeta{
+	bound, err := s.store.BindDevice(ctx, dev.ID, keyHash, EnrollMeta{
 		TokenHash:    hashToken(token),
 		Hostname:     cleanText(req.Hostname, 128),
 		OS:           cleanText(req.OS, 128),
@@ -795,7 +797,8 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	dev, err := s.store.GetDeviceByTokenHash(ctx, hashToken(token))
+	tokenHash := hashToken(token)
+	dev, err := s.store.GetDeviceByTokenHash(ctx, tokenHash)
 	if errors.Is(err, ErrNotFound) {
 		writeError(w, http.StatusUnauthorized, "Invalid device token.")
 		return
@@ -827,7 +830,13 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusTooManyRequests, "Too many reports; slow down.")
 		return
 	}
-	if err := s.store.SaveReport(ctx, dev.ID, s.requestIP(r), cleanText(in.AgentVersion, 32), in, now); err != nil {
+	if err := s.store.SaveReport(ctx, dev.ID, tokenHash, s.requestIP(r), cleanText(in.AgentVersion, 32), in, now); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			// The token was rotated or the machine was removed while this
+			// request was in flight; do not persist anything for it.
+			writeError(w, http.StatusUnauthorized, "Invalid device token.")
+			return
+		}
 		s.logger.Error("report: save", "device", dev.ID, "err", err)
 		writeError(w, http.StatusInternalServerError, "Could not save report.")
 		return

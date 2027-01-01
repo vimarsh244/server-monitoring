@@ -552,13 +552,16 @@ func (s *Store) CreateDevice(ctx context.Context, name, enrollKeyHash string, no
 
 // BindDevice records an agent's first contact (or re-enrollment with the same
 // machine key): it issues a fresh device token and stores host metadata.
-func (s *Store) BindDevice(ctx context.Context, id string, meta EnrollMeta) (*Device, error) {
+// enrollKeyHash must be the hash of the key the caller presented; matching it
+// in the UPDATE makes the single-use consume atomic with key rotation, so an
+// in-flight request using a just-revoked key cannot bind after the rotation.
+func (s *Store) BindDevice(ctx context.Context, id, enrollKeyHash string, meta EnrollMeta) (*Device, error) {
 	// Enrollment keys are single-use: clear the key hash in the same statement
 	// that installs the device token, so a key can never be replayed.
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE devices SET token_hash = ?, enroll_key_hash = NULL, hostname = ?, os = ?, kernel = ?, arch = ?, agent_version = ?, last_ip = ?
-		WHERE id = ? AND enroll_key_hash IS NOT NULL`,
-		meta.TokenHash, meta.Hostname, meta.OS, meta.Kernel, meta.Arch, meta.AgentVersion, meta.LastIP, id)
+		WHERE id = ? AND enroll_key_hash = ?`,
+		meta.TokenHash, meta.Hostname, meta.OS, meta.Kernel, meta.Arch, meta.AgentVersion, meta.LastIP, id, enrollKeyHash)
 	if err != nil {
 		return nil, err
 	}
@@ -747,10 +750,10 @@ const (
 	upsertProcessesSQL = `
 		INSERT INTO device_processes (device_id, top_cpu, top_mem) VALUES (?, ?, ?)
 		ON CONFLICT(device_id) DO UPDATE SET top_cpu = excluded.top_cpu, top_mem = excluded.top_mem`
-	updateDeviceSeenSQL = `UPDATE devices SET last_seen = ?, last_ip = ?, agent_version = CASE WHEN ? <> '' THEN ? ELSE agent_version END WHERE id = ?`
+	updateDeviceSeenSQL = `UPDATE devices SET last_seen = ?, last_ip = ?, agent_version = CASE WHEN ? <> '' THEN ? ELSE agent_version END WHERE id = ? AND token_hash = ?`
 )
 
-func (s *Store) SaveReport(ctx context.Context, deviceID, ip, agentVersion string, rep ReportInput, now int64) error {
+func (s *Store) SaveReport(ctx context.Context, deviceID, tokenHash, ip, agentVersion string, rep ReportInput, now int64) error {
 	topCPU, err := json.Marshal(nonNilProcesses(rep.TopCPU))
 	if err != nil {
 		return err
@@ -778,14 +781,22 @@ func (s *Store) SaveReport(ctx context.Context, deviceID, ip, agentVersion strin
 		return err
 	}
 	defer tx.Rollback()
+	// Verify the presented token is still the machine's active token in the
+	// same transaction that writes the report. This closes the window where a
+	// token rotated/revoked (or a machine deleted) after authentication could
+	// still persist one more report and mark a re-keyed machine online.
+	res, err := tx.StmtContext(ctx, deviceStmt).ExecContext(ctx, now, ip, agentVersion, agentVersion, deviceID, tokenHash)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
 	if _, err := tx.StmtContext(ctx, insertStmt).ExecContext(ctx,
 		deviceID, now, rep.CPU, rep.Mem, rep.Disk, rep.MemUsed, rep.MemTotal, rep.DiskUsed, rep.DiskTotal, rep.Load1, rep.Uptime, rep.Cores); err != nil {
 		return err
 	}
 	if _, err := tx.StmtContext(ctx, processStmt).ExecContext(ctx, deviceID, string(topCPU), string(topMem)); err != nil {
-		return err
-	}
-	if _, err := tx.StmtContext(ctx, deviceStmt).ExecContext(ctx, now, ip, agentVersion, agentVersion, deviceID); err != nil {
 		return err
 	}
 	return tx.Commit()
