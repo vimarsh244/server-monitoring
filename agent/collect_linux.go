@@ -5,7 +5,6 @@ package main
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"math"
 	"os"
 	"runtime"
@@ -230,13 +229,24 @@ func openatPath(dirfd int, path []byte) (int, error) {
 	}
 }
 
+// maxProcFileBytes bounds how much a single proc file can make the collector
+// allocate. Even /proc/stat on very large machines stays well under this.
+const maxProcFileBytes = 8 << 20
+
 // readAllFD reads fd until EOF into buf, growing it only if needed. The
 // returned slice reuses buf's storage and is valid until the next read.
 func readAllFD(fd int, buf []byte) ([]byte, error) {
 	buf = buf[:0]
 	for {
 		if len(buf) == cap(buf) {
-			nb := make([]byte, len(buf), cap(buf)*2+512)
+			if cap(buf) >= maxProcFileBytes {
+				return buf, errors.New("proc file too large")
+			}
+			newCap := cap(buf)*2 + 512
+			if newCap > maxProcFileBytes {
+				newCap = maxProcFileBytes
+			}
+			nb := make([]byte, len(buf), newCap)
 			copy(nb, buf)
 			buf = nb
 		}
@@ -446,6 +456,11 @@ func parseMeminfo(data []byte) (total, available uint64, err error) {
 		if !ok {
 			continue
 		}
+		// Ignore absurd values that would overflow when converted to bytes
+		// (real machines are many orders of magnitude below 16 PiB).
+		if v > (1<<54)/1024 {
+			continue
+		}
 		v *= 1024 // values are in kB
 		switch string(line[:colon]) {
 		case "MemTotal":
@@ -513,8 +528,8 @@ func parseLoadavg(data []byte) (float64, error) {
 		return 0, errors.New("empty /proc/loadavg")
 	}
 	v, err := strconv.ParseFloat(string(data[i:j]), 64)
-	if err != nil {
-		return 0, fmt.Errorf("parse /proc/loadavg: %w", err)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, errors.New("parse /proc/loadavg: invalid value")
 	}
 	return v, nil
 }
@@ -540,7 +555,7 @@ func parseUptime(data []byte) (int64, error) {
 		return 0, errors.New("empty /proc/uptime")
 	}
 	v, err := strconv.ParseFloat(string(data[i:j]), 64)
-	if err != nil || v < 0 {
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v >= float64(math.MaxInt64) {
 		return 0, errors.New("parse /proc/uptime: invalid value")
 	}
 	return int64(v), nil

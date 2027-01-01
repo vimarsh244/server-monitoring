@@ -29,6 +29,7 @@ const (
 	maxResponseBytes = 128 << 10
 	maxHeaderBytes   = 64 << 10
 	maxHeaderLine    = 16 << 10
+	maxTrailerBytes  = 8 << 10
 	clientTimeout    = 15 * time.Second
 )
 
@@ -378,13 +379,29 @@ func (c *apiClient) roundTrip(ctx context.Context, method, path, bearer string, 
 		deadline = time.Now().Add(clientTimeout)
 	}
 
+	dialAddr := ep.addr
+	if proxy != nil {
+		dialAddr = proxy.ep.addr
+	}
 	dialer := &net.Dialer{Timeout: clientTimeout}
-	var conn net.Conn
+	raw, err := dialer.DialContext(ctx, "tcp", dialAddr)
+	if err != nil {
+		return 0, nil, err
+	}
+	// Close the socket if the context is cancelled at any stage (TLS
+	// handshake, proxy CONNECT, request/response I/O), and apply the request
+	// deadline before the handshake so every stage is bounded.
+	stop := context.AfterFunc(ctx, func() { raw.Close() })
+	defer func() {
+		stop()
+		raw.Close()
+	}()
+	if err := raw.SetDeadline(deadline); err != nil {
+		return 0, nil, err
+	}
+
+	var conn net.Conn = raw
 	if proxy == nil {
-		conn, err = dialer.DialContext(ctx, "tcp", ep.addr)
-		if err != nil {
-			return 0, nil, err
-		}
 		if ep.scheme == "https" {
 			conn, err = tlsHandshake(ctx, conn, ep.host, c.rootCAs)
 			if err != nil {
@@ -392,10 +409,6 @@ func (c *apiClient) roundTrip(ctx context.Context, method, path, bearer string, 
 			}
 		}
 	} else {
-		conn, err = dialer.DialContext(ctx, "tcp", proxy.ep.addr)
-		if err != nil {
-			return 0, nil, err
-		}
 		if proxy.ep.scheme == "https" {
 			conn, err = tlsHandshake(ctx, conn, proxy.ep.host, c.rootCAs)
 			if err != nil {
@@ -403,12 +416,7 @@ func (c *apiClient) roundTrip(ctx context.Context, method, path, bearer string, 
 			}
 		}
 		if ep.scheme == "https" {
-			if err := conn.SetDeadline(deadline); err != nil {
-				conn.Close()
-				return 0, nil, err
-			}
 			if err := sendConnect(conn, ep.addr, ep.hostHeader, proxy.auth); err != nil {
-				conn.Close()
 				return 0, nil, err
 			}
 			conn, err = tlsHandshake(ctx, conn, ep.host, c.rootCAs)
@@ -416,15 +424,6 @@ func (c *apiClient) roundTrip(ctx context.Context, method, path, bearer string, 
 				return 0, nil, err
 			}
 		}
-	}
-	if conn == nil {
-		return 0, nil, errors.New("no connection")
-	}
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
-	defer stop()
-	if err := conn.SetDeadline(deadline); err != nil {
-		return 0, nil, err
 	}
 
 	target := ep.basePath + path
@@ -730,7 +729,9 @@ func readChunkedBody(br *bufio.Reader) ([]byte, error) {
 			return nil, errors.New("malformed chunked encoding")
 		}
 		if size == 0 {
-			// Consume optional trailers.
+			// Consume optional trailers, bounded in total size so a malicious
+			// peer cannot keep the client reading until the deadline.
+			total := 0
 			for {
 				trailer, err := readLineLimited(br, maxHeaderLine)
 				if err != nil {
@@ -738,6 +739,10 @@ func readChunkedBody(br *bufio.Reader) ([]byte, error) {
 				}
 				if trailer == "" {
 					return out, nil
+				}
+				total += len(trailer) + 2
+				if total > maxTrailerBytes {
+					return nil, errors.New("HTTP trailers too large")
 				}
 			}
 		}

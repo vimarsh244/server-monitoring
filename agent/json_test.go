@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestEncodeEnrollMatchesStdlib(t *testing.T) {
@@ -76,6 +77,49 @@ func TestEncodeReportMatchesStdlib(t *testing.T) {
 	topCPU := payloadFromMetrics(Metrics{CPU: 1.5}, 15)
 	if topCPU.TopCPU == nil || topCPU.TopMem == nil || topCPU.ReportedInterval != 15 || topCPU.AgentVersion != version {
 		t.Fatalf("payloadFromMetrics did not normalize payload: %+v", topCPU)
+	}
+}
+
+func TestAppendJSONStringInvalidUTF8(t *testing.T) {
+	// Process names from /proc can contain arbitrary bytes; the encoder must
+	// still produce valid UTF-8 JSON, matching encoding/json's replacement.
+	raw := "ok\xff\xfeend\xc3"
+	got := appendJSONString(nil, raw)
+	if !utf8.Valid(got) {
+		t.Fatalf("encoded string is not valid UTF-8: %q", got)
+	}
+	var decoded string
+	if err := json.Unmarshal(got, &decoded); err != nil {
+		t.Fatalf("encoded string is not valid JSON (%q): %v", got, err)
+	}
+	std, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want string
+	if err := json.Unmarshal(std, &want); err != nil {
+		t.Fatal(err)
+	}
+	if decoded != want {
+		t.Fatalf("decoded %q, want %q", decoded, want)
+	}
+	// Note: encoding/json has used both a literal U+FFFD and a \ufffd escape
+	// across Go releases; only the decoded value is part of the contract.
+
+	payload := reportPayload{TopCPU: []Process{{Name: raw, PID: 1, CPU: 1}}, TopMem: []Process{}}
+	out, err := encodeReport(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !utf8.Valid(out) {
+		t.Fatalf("report with invalid UTF-8 name is not valid UTF-8: %q", out)
+	}
+	var back reportPayload
+	if err := json.Unmarshal(out, &back); err != nil {
+		t.Fatalf("report JSON invalid: %v", err)
+	}
+	if len(back.TopCPU) != 1 || back.TopCPU[0].Name != want {
+		t.Fatalf("process name decoded as %q, want %q", back.TopCPU[0].Name, want)
 	}
 }
 

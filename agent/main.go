@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 var version = "0.1.0"
@@ -57,7 +58,10 @@ func run(ctx context.Context, cfg Config, logger *agentLogger) error {
 
 	st, err := loadState(cfg.StatePath)
 	if err != nil {
-		return err
+		// A state file with unsafe permissions, a symlink, or corrupt contents
+		// cannot be fixed by restarting the service: require an operator (exit 3)
+		// instead of spinning in a systemd restart loop.
+		return &operatorError{err.Error()}
 	}
 	if st != nil && st.HubURL != cfg.HubURL {
 		logger.Info("hub URL changed; enrolling again", "old", st.HubURL, "new", cfg.HubURL)
@@ -146,15 +150,43 @@ func run(ctx context.Context, cfg Config, logger *agentLogger) error {
 	}
 }
 
-func enrollWithRetry(ctx context.Context, client *apiClient, cfg Config, logger *agentLogger) (State, error) {
-	meta := enrollRequest{
+// enrollMeta builds the enrollment payload. Fields are truncated to the limits
+// the hub stores so an unusually long value (for example a huge PRETTY_NAME in
+// /etc/os-release) can never push the request past the hub's body limit, which
+// would reject enrollment with a 400 error.
+func enrollMeta(cfg Config) enrollRequest {
+	host, _ := os.Hostname()
+	return enrollRequest{
 		Name:         cfg.Name,
-		OS:           osName(),
-		Kernel:       kernelRelease(),
-		Arch:         runtime.GOARCH,
-		AgentVersion: version,
+		Hostname:     truncateRunes(strings.TrimSpace(host), 128),
+		OS:           truncateRunes(strings.TrimSpace(osName()), 128),
+		Kernel:       truncateRunes(strings.TrimSpace(kernelRelease()), 128),
+		Arch:         truncateRunes(runtime.GOARCH, 32),
+		AgentVersion: truncateRunes(version, 32),
 	}
-	meta.Hostname, _ = os.Hostname()
+}
+
+// truncateRunes shortens s to at most max runes without splitting a UTF-8
+// sequence.
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	n := 0
+	for i := range s {
+		if n == max {
+			return s[:i]
+		}
+		n++
+	}
+	return s
+}
+
+func enrollWithRetry(ctx context.Context, client *apiClient, cfg Config, logger *agentLogger) (State, error) {
+	meta := enrollMeta(cfg)
 
 	backoff := 5 * time.Second
 	for {
