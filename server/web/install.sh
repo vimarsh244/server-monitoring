@@ -47,18 +47,63 @@ fi
 # machines must use HTTPS so the agent binary and report data are protected
 # in transit. VITALS_ALLOW_INSECURE=1 is an explicit escape hatch for trusted
 # private networks.
-SCHEME="${HUB_URL%%://*}"
-HOSTPORT="${HUB_URL#*://}"
-HOSTPART="${HOSTPORT%%/*}"
-HOSTPART="${HOSTPART##*@}"
-case "$HOSTPART" in
-  \[*\]:*) HOSTPART="${HOSTPART%%]*}]" ;;
-  \[*) HOSTPART="${HOSTPART}]" ;;
-  *:*) HOSTPART="${HOSTPART%%:*}" ;;
+#
+# Parse the authority strictly: no userinfo, query or fragment, and only exact
+# loopback hosts (localhost, 127.0.0.1, [::1]) count as local. Substring checks
+# like 127.* or stripping *@ after a #/? would misclassify URLs such as
+# http://127.0.0.1.evil.example or http://evil.example#@127.0.0.1.
+case "$HUB_URL" in
+  *\?*|*#*) fail "hub URL must not contain a query or fragment" ;;
 esac
+SCHEME="${HUB_URL%%://*}"
+AUTHORITY="${HUB_URL#*://}"
+AUTHORITY="${AUTHORITY%%/*}"
+[ -n "$AUTHORITY" ] || fail "hub URL must include a host"
+case "$AUTHORITY" in
+  *@*) fail "hub URL must not include credentials" ;;
+esac
+HOSTPART=""
+PORT=""
+case "$AUTHORITY" in
+  \[*)
+    case "$AUTHORITY" in
+      *\]*) ;;
+      *) fail "invalid IPv6 host in hub URL" ;;
+    esac
+    HOSTPART="${AUTHORITY#\[}"
+    HOSTPART="${HOSTPART%%]*}"
+    REST="${AUTHORITY#*\]}"
+    case "$REST" in
+      '') ;;
+      :*) PORT="${REST#:}" ;;
+      *) fail "invalid host in hub URL" ;;
+    esac
+    HOSTPART="[$HOSTPART]"
+    ;;
+  ::1)
+    HOSTPART="::1"
+    ;;
+  *:*:*)
+    fail "IPv6 hosts in hub URLs must be wrapped in brackets, e.g. http://[::1]:8080"
+    ;;
+  *:*)
+    PORT="${AUTHORITY#*:}"
+    HOSTPART="${AUTHORITY%%:*}"
+    [ -n "$PORT" ] || fail "hub URL has an invalid port"
+    ;;
+  *)
+    HOSTPART="$AUTHORITY"
+    ;;
+esac
+[ -n "$HOSTPART" ] || fail "hub URL must include a host"
+if [ -n "$PORT" ]; then
+  case "$PORT" in
+    *[!0-9]*) fail "hub URL has an invalid port" ;;
+  esac
+fi
 LOOPBACK=0
 case "$HOSTPART" in
-  localhost|127.*|\[::1\]|::1) LOOPBACK=1 ;;
+  localhost|127.0.0.1|"[::1]"|::1) LOOPBACK=1 ;;
 esac
 if [ "$SCHEME" = "http" ] && [ "$LOOPBACK" != "1" ]; then
   if [ "${VITALS_ALLOW_INSECURE:-0}" = "1" ]; then
