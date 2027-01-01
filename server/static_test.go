@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"io"
 	"net/http"
 	"strconv"
@@ -14,6 +16,9 @@ func rawGet(t *testing.T, client *http.Client, url string, headers map[string]st
 	if err != nil {
 		t.Fatalf("new request: %v", err)
 	}
+	// Default to the identity representation so header assertions see the
+	// stored bytes; tests that exercise gzip set Accept-Encoding explicitly.
+	req.Header.Set("Accept-Encoding", "identity")
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
@@ -138,6 +143,132 @@ func TestStaticAssetsPreloadETagAndCaching(t *testing.T) {
 	status, _, _ = rawGet(t, client, base+"/assets/nope.js", nil)
 	if status != http.StatusNotFound {
 		t.Fatalf("missing asset status = %d, want 404", status)
+	}
+}
+
+func TestStaticAssetsGzipNegotiation(t *testing.T) {
+	_, ts, client, _ := newTestEnv(t)
+	base := ts.URL
+
+	_, identityJS, identityHeaders := rawGet(t, client, base+"/assets/app.js", nil)
+	if identityHeaders.Get("Content-Encoding") != "" {
+		t.Fatalf("identity response should not be gzip-encoded: %v", identityHeaders)
+	}
+	if identityHeaders.Get("Vary") != "Accept-Encoding" {
+		t.Fatalf("identity response should vary on Accept-Encoding: %v", identityHeaders)
+	}
+	identityETag := identityHeaders.Get("ETag")
+
+	// A gzip-capable client gets a compressed payload that expands to the same
+	// bytes, with its own strong ETag.
+	status, gzBody, gzHeaders := rawGet(t, client, base+"/assets/app.js", map[string]string{"Accept-Encoding": "gzip, deflate, br"})
+	mustStatus(t, status, http.StatusOK, gzBody)
+	if gzHeaders.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want gzip", gzHeaders.Get("Content-Encoding"))
+	}
+	if gzHeaders.Get("Vary") != "Accept-Encoding" {
+		t.Fatalf("gzip response should vary on Accept-Encoding: %v", gzHeaders)
+	}
+	if cl := gzHeaders.Get("Content-Length"); cl != strconv.Itoa(len(gzBody)) {
+		t.Fatalf("gzip Content-Length = %q, want %d", cl, len(gzBody))
+	}
+	gzETag := gzHeaders.Get("ETag")
+	if gzETag == "" || gzETag == identityETag {
+		t.Fatalf("gzip ETag %q should differ from identity ETag %q", gzETag, identityETag)
+	}
+	if len(gzBody) >= len(identityJS) {
+		t.Fatalf("gzip payload (%d) should be smaller than identity (%d)", len(gzBody), len(identityJS))
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(gzBody))
+	if err != nil {
+		t.Fatalf("gzip reader: %v", err)
+	}
+	decoded, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("gunzip: %v", err)
+	}
+	if err := zr.Close(); err != nil {
+		t.Fatalf("close gunzip: %v", err)
+	}
+	if !bytes.Equal(decoded, identityJS) {
+		t.Fatalf("gzip body does not decode to identity app.js")
+	}
+
+	// ETags select the matching representation.
+	status, body, _ := rawGet(t, client, base+"/assets/app.js", map[string]string{"Accept-Encoding": "gzip", "If-None-Match": gzETag})
+	if status != http.StatusNotModified || len(body) != 0 {
+		t.Fatalf("gzip If-None-Match status=%d body=%d, want 304", status, len(body))
+	}
+	status, body, headers := rawGet(t, client, base+"/assets/app.js", map[string]string{"Accept-Encoding": "gzip", "If-None-Match": identityETag})
+	if status != http.StatusOK || headers.Get("Content-Encoding") != "gzip" || len(body) != len(gzBody) {
+		t.Fatalf("identity ETag with gzip request status=%d enc=%q len=%d", status, headers.Get("Content-Encoding"), len(body))
+	}
+	status, body, headers = rawGet(t, client, base+"/assets/app.js", map[string]string{"If-None-Match": gzETag})
+	if status != http.StatusOK || headers.Get("Content-Encoding") != "" || len(body) != len(identityJS) {
+		t.Fatalf("gzip ETag with identity request status=%d enc=%q len=%d", status, headers.Get("Content-Encoding"), len(body))
+	}
+
+	// CSS is compressed too; q=0 and wildcard handling follow Accept-Encoding.
+	status, cssGz, cssHeaders := rawGet(t, client, base+"/assets/app.css", map[string]string{"Accept-Encoding": "gzip"})
+	mustStatus(t, status, http.StatusOK, cssGz)
+	if cssHeaders.Get("Content-Encoding") != "gzip" || len(cssGz) >= 20000 {
+		t.Fatalf("css gzip headers=%v len=%d", cssHeaders, len(cssGz))
+	}
+	status, body, headers = rawGet(t, client, base+"/assets/app.css", map[string]string{"Accept-Encoding": "gzip;q=0, identity;q=1"})
+	if status != http.StatusOK || headers.Get("Content-Encoding") != "" || bytes.HasPrefix(body, []byte{0x1f, 0x8b}) {
+		t.Fatalf("gzip;q=0 should get identity: status=%d enc=%q", status, headers.Get("Content-Encoding"))
+	}
+	status, _, headers = rawGet(t, client, base+"/assets/app.css", map[string]string{"Accept-Encoding": "*"})
+	if status != http.StatusOK || headers.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("wildcard Accept-Encoding should get gzip: status=%d enc=%q", status, headers.Get("Content-Encoding"))
+	}
+
+	// HEAD on a gzip representation advertises the compressed length and sends no body.
+	req, _ := http.NewRequest(http.MethodHead, base+"/assets/app.js", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("HEAD app.js: %v", err)
+	}
+	headBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(headBody) != 0 {
+		t.Fatalf("HEAD gzip status=%d body=%d", resp.StatusCode, len(headBody))
+	}
+	if cl := resp.Header.Get("Content-Length"); cl != strconv.Itoa(len(gzBody)) {
+		t.Fatalf("HEAD gzip Content-Length = %q, want %d", cl, len(gzBody))
+	}
+
+	// Fonts are already compressed and are never double-encoded.
+	status, _, fontHeaders := rawGet(t, client, base+"/assets/fonts/ibm-plex-sans-var.woff2", map[string]string{"Accept-Encoding": "gzip"})
+	mustStatus(t, status, http.StatusOK, nil)
+	if fontHeaders.Get("Content-Encoding") != "" || fontHeaders.Get("Vary") != "" {
+		t.Fatalf("font should be served as-is: %v", fontHeaders)
+	}
+}
+
+func TestAcceptsGzip(t *testing.T) {
+	cases := []struct {
+		header string
+		want   bool
+	}{
+		{"", false},
+		{"gzip", true},
+		{"GZIP", true},
+		{"deflate, gzip, br", true},
+		{"gzip;q=0", false},
+		{"gzip; q=0.0", false},
+		{"gzip;q=0.5", true},
+		{"deflate, *;q=0.1", true},
+		{"*;q=0", false},
+		{"br, deflate", false},
+		{"gzip;q=0, *", false}, // explicit gzip rejection wins over wildcard
+		{"gzip;q=0.5;foo=bar", true},
+	}
+	for _, c := range cases {
+		if got := acceptsGzip(c.header); got != c.want {
+			t.Errorf("acceptsGzip(%q) = %v, want %v", c.header, got, c.want)
+		}
 	}
 }
 

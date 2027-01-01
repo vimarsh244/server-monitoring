@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
@@ -34,12 +35,37 @@ var agentBinaries = map[string]bool{
 
 // webAsset is an embedded static file read once at startup so requests do
 // not re-read and re-decompress the embed FS, and so assets can carry an ETag
-// for cheap 304 revalidation.
+// for cheap 304 revalidation. Text assets are also gzip-compressed once at
+// startup and served when the client accepts gzip, cutting the dashboard's
+// first-load transfer from ~145 KB of JS/CSS to ~33 KB.
 type webAsset struct {
 	data         []byte
+	gzipData     []byte // nil when not compressible or already compressed
 	contentType  string
 	cacheControl string
 	etag         string
+	gzipEtag     string
+}
+
+func etagFor(data []byte) string {
+	sum := sha256.Sum256(data)
+	return `"` + hex.EncodeToString(sum[:12]) + `"`
+}
+
+func gzipAsset(data []byte) []byte {
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, gzip.DefaultCompression)
+	if err != nil {
+		return nil
+	}
+	if _, err := zw.Write(data); err != nil {
+		_ = zw.Close()
+		return nil
+	}
+	if err := zw.Close(); err != nil {
+		return nil
+	}
+	return buf.Bytes()
 }
 
 func loadWebAssets(webFS fs.FS) (map[string]webAsset, error) {
@@ -55,32 +81,84 @@ func loadWebAssets(webFS fs.FS) (map[string]webAsset, error) {
 		ext := strings.ToLower(path.Ext(name))
 		ctype := mime.TypeByExtension(ext)
 		cache := "no-cache"
+		compressible := false
 		switch ext {
 		case ".html":
 			ctype = "text/html; charset=utf-8"
+			compressible = true
 		case ".js":
 			ctype = "text/javascript; charset=utf-8"
+			compressible = true
 		case ".css":
 			ctype = "text/css; charset=utf-8"
+			compressible = true
 		case ".svg":
 			ctype = "image/svg+xml"
+			compressible = true
+		case ".sh":
+			compressible = true
 		case ".woff2":
 			ctype = "font/woff2"
 			cache = "public, max-age=86400"
 		}
-		sum := sha256.Sum256(data)
-		assets[name] = webAsset{
+		asset := webAsset{
 			data:         data,
 			contentType:  ctype,
 			cacheControl: cache,
-			etag:         `"` + hex.EncodeToString(sum[:12]) + `"`,
+			etag:         etagFor(data),
 		}
+		if compressible && len(data) > 512 {
+			if gz := gzipAsset(data); len(gz) > 0 && len(gz) < len(data) {
+				asset.gzipData = gz
+				asset.gzipEtag = etagFor(gz)
+			}
+		}
+		assets[name] = asset
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	return assets, nil
+}
+
+// acceptsGzip reports whether an Accept-Encoding header value allows gzip.
+// Only gzip and identity are supported, so other encodings are ignored.
+func acceptsGzip(header string) bool {
+	if header == "" {
+		return false
+	}
+	sawGzip := false
+	gzipOK := false
+	wildcardOK := false
+	for _, part := range strings.Split(header, ",") {
+		encoding, params, _ := strings.Cut(part, ";")
+		encoding = strings.ToLower(strings.TrimSpace(encoding))
+		if encoding != "gzip" && encoding != "*" {
+			continue
+		}
+		q := 1.0
+		for params != "" {
+			var param string
+			param, params, _ = strings.Cut(params, ";")
+			key, value, ok := strings.Cut(strings.TrimSpace(param), "=")
+			if ok && strings.EqualFold(strings.TrimSpace(key), "q") {
+				if parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64); err == nil {
+					q = parsed
+				}
+			}
+		}
+		if encoding == "gzip" {
+			sawGzip = true
+			gzipOK = q > 0
+		} else {
+			wildcardOK = q > 0
+		}
+	}
+	if sawGzip {
+		return gzipOK
+	}
+	return wildcardOK
 }
 
 type Server struct {
@@ -339,17 +417,25 @@ func (s *Server) serveWebAsset(w http.ResponseWriter, r *http.Request, asset web
 	if asset.cacheControl != "" {
 		h.Set("Cache-Control", asset.cacheControl)
 	}
-	if asset.etag != "" {
-		h.Set("ETag", asset.etag)
+	data, etag := asset.data, asset.etag
+	if len(asset.gzipData) > 0 {
+		h.Add("Vary", "Accept-Encoding")
+		if acceptsGzip(r.Header.Get("Accept-Encoding")) {
+			data, etag = asset.gzipData, asset.gzipEtag
+			h.Set("Content-Encoding", "gzip")
+		}
 	}
-	if etagMatches(r.Header.Get("If-None-Match"), asset.etag) {
+	if etag != "" {
+		h.Set("ETag", etag)
+	}
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	h.Set("Content-Length", strconv.Itoa(len(asset.data)))
+	h.Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
-		_, _ = w.Write(asset.data)
+		_, _ = w.Write(data)
 	}
 }
 

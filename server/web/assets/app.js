@@ -388,7 +388,8 @@ function tickAgoLabels() {
     const ts = Number(el.dataset.ts);
     if (!Number.isFinite(ts) || !el.dataset.ts) return;
     const prefix = el.dataset.prefix || '';
-    el.textContent = `${prefix ? `${prefix} ` : ''}${fmtAgo(ts, now)}`;
+    const text = `${prefix ? `${prefix} ` : ''}${fmtAgo(ts, now)}`;
+    if (el.textContent !== text) el.textContent = text;
   });
   tickSyncLabel();
 }
@@ -399,13 +400,15 @@ function tickSyncLabel() {
   const sync = pill.querySelector('.js-sync');
   pill.classList.toggle('is-stale', state.syncStale);
   if (!sync) return;
+  let text;
   if (state.syncStale) {
-    sync.textContent = 'Reconnecting…';
+    text = 'Reconnecting…';
   } else {
     const ms = Math.max(0, Date.now() - state.lastSyncAt);
     const sec = Math.floor(ms / 1000);
-    sync.textContent = sec < 3 ? 'Live · synced just now' : `Live · synced ${fmtAgo(serverNow() - sec, serverNow())}`;
+    text = sec < 3 ? 'Live · synced just now' : `Live · synced ${fmtAgo(serverNow() - sec, serverNow())}`;
   }
+  if (sync.textContent !== text) sync.textContent = text;
 }
 
 function closeSidebar() {
@@ -491,13 +494,14 @@ function initChart() {
     const gapLimit = Math.max(step * 1.75, Number(data.device.offline_after_seconds) || 90);
     const runs = [];
     let run = [];
-    points.forEach((p, i) => {
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i];
       if (run.length && p.t - run[run.length - 1].t > gapLimit) {
         runs.push(run);
         run = [];
       }
-      run.push({ ...p, _i: i });
-    });
+      run.push(p);
+    }
     if (run.length) runs.push(run);
 
     const parts = [];
@@ -560,21 +564,38 @@ function initChart() {
     canvas.innerHTML = parts.join('');
     const cross = canvas.querySelector('#chart-cross');
     const selRect = canvas.querySelector('#chart-select');
+    const markers = {};
+    activeKeys.forEach((k) => {
+      markers[k] = canvas.querySelector(`.chart-marker-${k}`);
+    });
+    // Build the tooltip rows once per chart draw; pointer moves only update
+    // the text of the row that changed instead of reparsing innerHTML.
+    tip.innerHTML = `<div class="tt-time"></div>${activeKeys
+      .map((k) => `<div class="tt-row"><span class="tt-name"><span class="tt-dot ${k}"></span>${METRICS[k].label}</span><span class="tt-val"></span></div>`)
+      .join('')}`;
+    const tipTimeEl = tip.firstElementChild;
+    const tipValEls = activeKeys.map((k, i) => tip.children[i + 1].querySelector('.tt-val'));
     const hintEl = document.querySelector('.chart-hint');
     const baseHint = hintEl ? hintEl.textContent : '';
     let drag = null;
+    let shown = -1;
+    let shownCx = 0;
+    let shownWidth = 0;
 
     const restoreHint = () => {
       if (hintEl && hintEl.textContent !== baseHint) hintEl.textContent = baseHint;
     };
 
     const hide = () => {
-      tip.classList.remove('show');
-      if (cross) cross.setAttribute('visibility', 'hidden');
-      activeKeys.forEach((k) => {
-        const mk = canvas.querySelector(`.chart-marker-${k}`);
-        if (mk) mk.setAttribute('visibility', 'hidden');
-      });
+      if (shown !== -1 || tip.classList.contains('show')) {
+        shown = -1;
+        tip.classList.remove('show');
+        if (cross) cross.setAttribute('visibility', 'hidden');
+        activeKeys.forEach((k) => {
+          const mk = markers[k];
+          if (mk) mk.setAttribute('visibility', 'hidden');
+        });
+      }
     };
 
     const show = (ev) => {
@@ -594,29 +615,35 @@ function initChart() {
           best = i;
         }
       }
+      // Moving inside the same data bucket needs no DOM or layout work.
+      if (best === shown && tip.classList.contains('show')) return;
       const p = points[best];
       const cx = xOf(p.t);
-      if (cross) {
-        cross.setAttribute('visibility', 'visible');
-        cross.setAttribute('x1', cx.toFixed(1));
-        cross.setAttribute('x2', cx.toFixed(1));
-      }
-      activeKeys.forEach((k) => {
-        const mk = canvas.querySelector(`.chart-marker-${k}`);
-        if (mk) {
-          mk.setAttribute('visibility', 'visible');
-          mk.setAttribute('cx', cx.toFixed(1));
-          mk.setAttribute('cy', yOf(p[k]).toFixed(1));
+      if (best !== shown) {
+        shown = best;
+        shownCx = cx;
+        if (cross) {
+          cross.setAttribute('visibility', 'visible');
+          cross.setAttribute('x1', cx.toFixed(1));
+          cross.setAttribute('x2', cx.toFixed(1));
         }
-      });
-      const rows = activeKeys
-        .map((k) => `<div class="tt-row"><span class="tt-name"><span class="tt-dot ${k}"></span>${METRICS[k].label}</span><span class="tt-val">${fmt1(p[k])}%</span></div>`)
-        .join('');
-      tip.innerHTML = `<div class="tt-time">${esc(fmtTipTime(p.t, span))}</div>${rows}`;
-      tip.classList.add('show');
-      const tw = tip.offsetWidth || 160;
-      let left = cx + 14;
-      if (left + tw > W - 4) left = cx - tw - 14;
+        activeKeys.forEach((k) => {
+          const mk = markers[k];
+          if (mk) {
+            mk.setAttribute('visibility', 'visible');
+            mk.setAttribute('cx', cx.toFixed(1));
+            mk.setAttribute('cy', yOf(p[k]).toFixed(1));
+          }
+        });
+        tipTimeEl.textContent = fmtTipTime(p.t, span);
+        activeKeys.forEach((k, i) => {
+          tipValEls[i].textContent = `${fmt1(p[k])}%`;
+        });
+        shownWidth = tip.offsetWidth || 160;
+      }
+      if (!tip.classList.contains('show')) tip.classList.add('show');
+      let left = shownCx + 14;
+      if (left + shownWidth > W - 4) left = shownCx - shownWidth - 14;
       if (left < 4) left = 4;
       tip.style.left = `${Math.round(left)}px`;
     };
@@ -664,8 +691,8 @@ function initChart() {
       }
     };
     wrap.onpointermove = (ev) => {
-      const px = pxAt(ev);
       if (drag && drag.pointerId === ev.pointerId) {
+        const px = pxAt(ev);
         if (!drag.active && Math.abs(px - drag.startX) >= 6) {
           drag.active = true;
           hide();
@@ -680,7 +707,6 @@ function initChart() {
           }
           if (hintEl) hintEl.textContent = `Release to zoom · ${fmtWindowShort(timeAt(a), timeAt(b))}`;
           if (ev.cancelable) ev.preventDefault();
-          return;
         }
         return;
       }
@@ -745,7 +771,13 @@ function sidebarHTML() {
 
 function renderSidebar() {
   const el = document.getElementById('sidebar');
-  if (el) el.innerHTML = sidebarHTML();
+  if (!el) return;
+  // Rebuilding unchanged sidebar HTML on every poll churns the DOM and drops
+  // hover/focus state; skip the parse when the markup is identical.
+  const html = sidebarHTML();
+  if (el._lastHTML === html) return;
+  el._lastHTML = html;
+  el.innerHTML = html;
 }
 
 function renderShell() {

@@ -233,8 +233,13 @@ func openatPath(dirfd int, path []byte) (int, error) {
 // allocate. Even /proc/stat on very large machines stays well under this.
 const maxProcFileBytes = 8 << 20
 
-// readAllFD reads fd until EOF into buf, growing it only if needed. The
+// readAllFD reads a proc file into buf, growing it only if needed. The
 // returned slice reuses buf's storage and is valid until the next read.
+//
+// procfs generates file contents on read and returns the whole file in one
+// short read when it fits, so a read smaller than the destination buffer is
+// the end of the file. Stopping there saves the extra read() that returned 0
+// for every proc file on every collection (one per process for /proc/pid/stat).
 func readAllFD(fd int, buf []byte) ([]byte, error) {
 	buf = buf[:0]
 	for {
@@ -263,7 +268,7 @@ func readAllFD(fd int, buf []byte) ([]byte, error) {
 			}
 			return buf, errno
 		}
-		if n == 0 {
+		if n < len(dst) {
 			return buf, nil
 		}
 	}
