@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -350,4 +351,55 @@ func BenchmarkSaveReport(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+// BenchmarkConcurrentMixed measures a realistic concurrent dashboard + agent
+// ingest workload. Run with -cpu 8 (or more) to exercise the SQLite pool.
+func BenchmarkConcurrentMixed(b *testing.B) {
+	fx := newBenchFixture(b)
+	ctx := context.Background()
+	rep := ReportInput{
+		CPU: 12.5, Mem: 42.5, Disk: 61.2, MemUsed: 1, MemTotal: 2, DiskUsed: 3, DiskTotal: 4,
+		Load1: 0.4, Uptime: 100, Cores: 4,
+		TopCPU: []Process{{Name: "postgres", PID: 1, CPU: 1.2, Mem: 2}},
+		TopMem: []Process{{Name: "postgres", PID: 1, CPU: 1.2, Mem: 2}},
+	}
+	b.Run("overview", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			req := benchAuthedRequest(fx, http.MethodGet, "/api/overview", nil)
+			for pb.Next() {
+				w := newDiscardResponseWriter()
+				fx.handler.ServeHTTP(w, req)
+				if w.status != http.StatusOK {
+					b.Errorf("status %d", w.status)
+					return
+				}
+			}
+		})
+	})
+	b.Run("overview-and-ingest", func(b *testing.B) {
+		var seq atomic.Int64
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			req := benchAuthedRequest(fx, http.MethodGet, "/api/overview", nil)
+			for pb.Next() {
+				if seq.Add(1)%8 == 0 {
+					if err := fx.srv.store.SaveReport(ctx, fx.deviceID, "10.0.4.12", "0.1.0", rep, fx.now+seq.Load()); err != nil {
+						b.Error(err)
+						return
+					}
+					continue
+				}
+				w := newDiscardResponseWriter()
+				fx.handler.ServeHTTP(w, req)
+				if w.status != http.StatusOK {
+					b.Errorf("status %d", w.status)
+					return
+				}
+			}
+		})
+	})
 }

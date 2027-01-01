@@ -134,13 +134,13 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "Could not load reports.")
 			return
 		}
-		points, err := s.store.QuerySeries(ctx, dev.ID, now-3600, now, step)
+		spark, err := s.store.QuerySpark(ctx, dev.ID, now-3600, now, step)
 		if err != nil {
 			s.logger.Error("overview: spark", "device", dev.ID, "err", err)
 			writeError(w, http.StatusInternalServerError, "Could not load reports.")
 			return
 		}
-		view.Spark = sparkFromSeries(points)
+		view.Spark = spark
 		resp.Devices = append(resp.Devices, view)
 		switch view.Status {
 		case "online":
