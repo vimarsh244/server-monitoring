@@ -20,7 +20,8 @@ services:
       - "8080"
     read_only: true
     tmpfs:
-      - /tmp
+      # Size-limited, non-executable /tmp for SQLite/Go temporary files.
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
     cap_drop:
       - ALL
     security_opt:

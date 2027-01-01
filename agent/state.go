@@ -21,6 +21,13 @@ type State struct {
 	Name     string `json:"name"`
 }
 
+// stateOwnerAllowed reports whether a state file owner is acceptable. The
+// state holds the device bearer token, so it must belong to the user running
+// the agent and nobody else.
+func stateOwnerAllowed(uid, euid int) bool {
+	return uid == euid
+}
+
 func loadState(path string) (*State, error) {
 	linfo, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -45,12 +52,15 @@ func loadState(path string) (*State, error) {
 		return nil, err
 	}
 	defer f.Close()
-	// Check the opened file descriptor rather than the path that was stat'ed
-	// above, so swapping the path between the check and the read cannot
-	// bypass the permission check.
+	// Validate the opened file descriptor rather than the path that was
+	// lstat'ed above, so swapping the path between the check and the read
+	// cannot bypass the type, permission, ownership or size checks.
 	info, err := f.Stat()
 	if err != nil {
 		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("state file %s is not a regular file; remove it and restart the agent to enroll again", path)
 	}
 	if !os.SameFile(linfo, info) {
 		return nil, fmt.Errorf("state file %s changed while it was being opened", path)
@@ -59,6 +69,9 @@ func loadState(path string) (*State, error) {
 	// by other users.
 	if perm := info.Mode().Perm(); perm&0o077 != 0 {
 		return nil, fmt.Errorf("state file %s has overly open permissions (%04o); run: chmod 600 %s", path, perm, path)
+	}
+	if uid, ok := fileOwner(info); ok && !stateOwnerAllowed(uid, os.Geteuid()) {
+		return nil, fmt.Errorf("state file %s is owned by uid %d; it must be owned by the agent user (uid %d); remove it and restart the agent to enroll again", path, uid, os.Geteuid())
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxStateBytes+1))
 	if err != nil {

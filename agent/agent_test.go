@@ -120,13 +120,22 @@ func TestReadConfigFileAndPrecedence(t *testing.T) {
 	}
 }
 
-func TestConfigValidation(t *testing.T) {
-	// Keep auto-discovery away from a real ~/.config/vitals/agent.conf.
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("VITALS_KEY", "")
+// isolateConfigEnv keeps loadConfig tests from reading the developer's real
+// ~/.config/vitals/agent.conf or VITALS_* environment variables.
+func isolateConfigEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("VITALS_CONFIG", "")
 	t.Setenv("VITALS_URL", "")
+	t.Setenv("VITALS_KEY", "")
 	t.Setenv("VITALS_NAME", "")
 	t.Setenv("VITALS_STATE", "")
+}
+
+func TestConfigValidation(t *testing.T) {
+	isolateConfigEnv(t)
 	if _, err := loadConfig([]string{"--url", "ftp://example.com", "--key", "x"}); err == nil {
 		t.Fatal("expected invalid scheme error")
 	}
@@ -165,11 +174,101 @@ func TestSecretFilesRejectLoosePermissions(t *testing.T) {
 	if err := saveState(statePath, st); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(statePath, 0o644); err != nil {
+	for _, perm := range []os.FileMode{0o644, 0o640, 0o660, 0o604} {
+		if err := os.Chmod(statePath, perm); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadState(statePath); err == nil {
+			t.Errorf("state file mode %04o should be rejected", perm)
+		}
+	}
+}
+
+func TestSecretFileOwnerAndTypeChecks(t *testing.T) {
+	if !configOwnerAllowed(0, 1001) || !configOwnerAllowed(1001, 1001) {
+		t.Fatal("root and the agent user should be allowed config owners")
+	}
+	if configOwnerAllowed(1002, 1001) {
+		t.Fatal("another non-root user must not own the config file")
+	}
+	if !stateOwnerAllowed(1001, 1001) {
+		t.Fatal("the agent user should own the state file")
+	}
+	for _, tc := range [][2]int{{0, 1001}, {1002, 1001}, {1001, 0}} {
+		if stateOwnerAllowed(tc[0], tc[1]) {
+			t.Fatalf("stateOwnerAllowed(%d, %d) should be false", tc[0], tc[1])
+		}
+	}
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "agent.conf")
+	if err := os.WriteFile(cfgPath, []byte("VITALS_URL=https://example.com\nVITALS_KEY=vtl_abc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, ok := fileOwner(info)
+	if !ok {
+		t.Skip("file ownership is not available on this platform")
+	}
+	if uid != os.Geteuid() {
+		t.Fatalf("test config owner = %d, want euid %d", uid, os.Geteuid())
+	}
+	if _, err := readConfigFile(cfgPath); err != nil {
+		t.Fatalf("config owned by the agent user should be accepted: %v", err)
+	}
+
+	// Non-regular files are rejected even when their mode looks private.
+	if _, err := readConfigFile(dir); err == nil {
+		t.Fatal("directory must not be accepted as a config file")
+	}
+	// Symlinks are validated against the file that is actually opened.
+	link := filepath.Join(dir, "link.conf")
+	if err := os.Symlink(cfgPath, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readConfigFile(link); err != nil {
+		t.Fatalf("symlink to private config should be accepted: %v", err)
+	}
+	if err := os.Chmod(cfgPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readConfigFile(link); err == nil {
+		t.Fatal("symlink to a world-readable config must be rejected")
+	}
+	if err := os.Chmod(cfgPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	statePath := filepath.Join(dir, "agent.json")
+	st := State{HubURL: "https://example.com", DeviceID: "abc", Token: "secret", Name: "vm"}
+	if err := saveState(statePath, st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadState(dir); err == nil {
+		t.Fatal("directory must not be accepted as a state file")
+	}
+	if got, err := loadState(statePath); err != nil || got == nil || *got != st {
+		t.Fatalf("state saved by the agent user should load: got=%+v err=%v", got, err)
+	}
+
+	if os.Geteuid() != 0 {
+		return
+	}
+	// As root we can also verify that foreign-owned secret files are refused.
+	if err := os.Chown(cfgPath, 65534, 65534); err != nil {
+		t.Skipf("cannot chown test files: %v", err)
+	}
+	if _, err := readConfigFile(cfgPath); err == nil {
+		t.Fatal("config owned by another user must be rejected")
+	}
+	if err := os.Chown(statePath, 65534, 65534); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := loadState(statePath); err == nil {
-		t.Error("state file mode 0644 should be rejected")
+		t.Fatal("state owned by another user must be rejected")
 	}
 }
 
@@ -185,6 +284,11 @@ func TestStateRoundTrip(t *testing.T) {
 	}
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("state permissions = %o, want 600", info.Mode().Perm())
+	}
+	if dirInfo, err := os.Stat(filepath.Dir(path)); err != nil {
+		t.Fatal(err)
+	} else if dirInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("state directory permissions = %o, want 700", dirInfo.Mode().Perm())
 	}
 	got, err := loadState(path)
 	if err != nil {

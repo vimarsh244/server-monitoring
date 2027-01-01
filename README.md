@@ -117,13 +117,16 @@ Open <http://localhost:8080> and sign in with `ADMIN_PASSWORD`.
 
 - `docker-compose.yml` publishes **no host port**; it is safe for Coolify or any reverse proxy on a Docker network.
 - `docker-compose.local.yml` adds a loopback-only port (`127.0.0.1:${VITALS_PORT:-8080}:8080`). If 8080 is already taken on your machine, set `VITALS_PORT=8081` in `.env`.
-- The compose file runs the container read-only, drops all capabilities, enables `no-new-privileges`, and keeps data in the `vitals-data` named volume.
+- The compose file runs the container read-only, drops all capabilities, enables `no-new-privileges`, mounts `/tmp` as a size-limited `noexec,nosuid,nodev` tmpfs, and keeps data in the `vitals-data` named volume.
 
 Or with plain Docker:
 
 ```bash
 docker build -t vitals .
-docker run -d --name vitals -p 127.0.0.1:8080:8080 -v vitals-data:/data \
+docker run -d --name vitals --read-only \
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
+  --cap-drop ALL --security-opt no-new-privileges:true \
+  -p 127.0.0.1:8080:8080 -v vitals-data:/data \
   -e ADMIN_PASSWORD="$(openssl rand -base64 24)" \
   vitals
 ```
@@ -148,7 +151,7 @@ Vitals is a single container with one persistent directory. **Use the Dockerfile
    | `TRUST_PROXY` | no | `auto` (default). Trusts `X-Forwarded-*` only from loopback/private peers (Traefik/Coolify on the Docker network), which also makes login throttling key on the real client IP. |
 
    Older versions also asked for `AGENT_KEY` and `SESSION_SECRET`; **both are no longer used** and can be removed. Do not set `PORT` or `VITALS_DB` unless you have a reason — they default to `8080` and `/data/vitals.db`.
-5. Add **Persistent Storage** mounted at `/data`. A named Docker volume inherits ownership for UID `10001` automatically. If you use a host bind mount instead, make it writable by the container user: `sudo chown -R 10001:10001 /path/on/host`.
+5. Add **Persistent Storage** mounted at `/data`. A named Docker volume inherits ownership for UID `10001` automatically. If you use a host bind mount instead, make it writable only by the container user: `sudo chown -R 10001:10001 /path/on/host && sudo chmod 700 /path/on/host`.
 6. Set your **Domain** (for example `https://vitals.example.com`) and enable HTTPS. Traefik handles certificates. The hub sends HSTS whenever it sees an HTTPS request (direct TLS or trusted proxy header).
 7. Set the **Health Check** path to `/healthz` (the image also has a `HEALTHCHECK` on `$PORT`).
 8. **Deploy**, open your domain and sign in with `ADMIN_PASSWORD`.
@@ -158,12 +161,14 @@ Notes for Coolify:
 
 - The container runs as UID/GID `10001` from the start and is compatible with read-only root filesystems; SQLite writes only to `/data`.
 - Changing environment variables requires a redeploy/restart. Changing `ADMIN_PASSWORD` invalidates every existing session (sessions are bound to a password fingerprint and removed).
-- **Backups:** the image includes the `sqlite3` CLI. From the Coolify terminal or `docker exec`:
+- **Backups:** the image includes the `sqlite3` CLI. From the Coolify terminal or `docker exec` (use your container name, e.g. `vitals` from the plain `docker run` example above):
   ```bash
-  sqlite3 /data/vitals.db ".backup '/data/backup.db'"
-  # then copy /data/backup.db out with docker cp / Coolify's file browser
+  docker exec vitals sh -c 'umask 077; sqlite3 /data/vitals.db ".backup /data/backup.db"'
+  docker cp vitals:/data/backup.db ./vitals-backup.db
+  docker exec vitals rm -f /data/backup.db
+  chmod 600 ./vitals-backup.db
   ```
-  Alternatively stop the container and copy the `/data` volume.
+  `umask 077` keeps the temporary copy private while it sits on the volume, and deleting it afterwards avoids leaving a second copy of the database there. A backup contains password/session/device-token hashes, so keep it private. To restore, stop the container, replace `/data/vitals.db` with the backup (remove any stale `/data/vitals.db-wal` and `/data/vitals.db-shm`, and keep the file owned by `10001:10001` if you use a bind mount), then start it again. Alternatively stop the container and copy the `/data` volume.
 - If a deploy still reports port 8080 in use, check what holds it on the host: `sudo ss -ltnp '( sport = :8080 )'` or `sudo docker ps --format '{{.Names}}\t{{.Ports}}' | grep 8080`. With the Dockerfile build pack and no published host port, that conflict cannot occur.
 
 ## Add machines
@@ -375,9 +380,10 @@ A security pass was run against authentication/access control, injection/XSS/CSR
 - **Input validation and output encoding.** All SQL is parameterized. Request bodies are size-limited and must be a single JSON object. Report ranges, timestamps, percentages, sizes, process counts and strings are validated/clamped. Machine names are limited to 48 characters of letters, numbers, spaces, dots, dashes and underscores — control, bidi and zero-width format characters are rejected. Every server/agent-provided string rendered by the dashboard is HTML-escaped; chart SVG and tooltips contain only constants and numbers. CSP is strict (`script-src 'self'`, `style-src 'self'`, no inline scripts or styles, `object-src 'none'`, `frame-ancestors 'none'`), plus `nosniff`, `X-Frame-Options: DENY` and `Referrer-Policy: same-origin`.
 - **HTTPS and headers.** `COOKIE_SECURE=auto` trusts `X-Forwarded-Proto: https` only from a trusted proxy, and HSTS (`max-age=31536000; includeSubDomains`) is emitted when the request is HTTPS. The installer refuses remote `http://` hub URLs and verifies the downloaded agent against a SHA-256 manifest from the hub. Always terminate TLS in front of the dashboard; do not expose plain HTTP.
 - **Report quota.** Each device token is subject to a generous rolling hourly limit (at least 120/hour, scaling with its interval up to 1600/hour) so a compromised or buggy agent cannot fill the disk in minutes; excess reports get `429`.
-- **File and container hardening.** SQLite files are created `0600`, `/data` is `0700`, and the image runs as UID/GID `10001` with no root entrypoint. The systemd installer runs the agent as an unprivileged `vitals` user with `0640 root:vitals` config, `0600` state, empty capability sets, private devices/tmp, read-only system and a `RestartPreventExitStatus=3`. The agent refuses config files with world access or group/world write bits and state files with any group/other permission.
+- **File and container hardening.** SQLite files are created `0600`, `/data` is `0700`, and the image runs as UID/GID `10001` with no root entrypoint. The systemd installer runs the agent as an unprivileged `vitals` user with `0640 root:vitals` config, `0600` state, empty capability sets, private devices/tmp, read-only system and a `RestartPreventExitStatus=3`. The agent validates the opened config/state file itself (no stat-then-open race), requires regular files, refuses config files with world access or group/world write bits or owned by anyone other than root or the agent user, and rejects state files with any group/other permission or a different owner.
 - **Secrets handling in the agent.** Agent logs never include keys or tokens. Config and state files are expected `0600` / `0640`; state writes are atomic and `0600`. Manual instructions avoid `--key` on the command line.
-- **What is not covered:** single-admin/password-only (no 2FA/OIDC), no application-level encryption of report contents (HTTPS is the transport control), no signed release keys beyond the hub-served SHA-256 manifest (which shares trust with the HTTPS server), no `govulncheck` in CI, base images/actions are tag-pinned rather than digest-pinned, and logs are process-local. If the hub VM dies, nothing alerts you (alert connectors are deferred); use an external uptime check on `/healthz`.
+- **Supply chain and CI.** CI runs with a read-only `GITHUB_TOKEN` and no persisted checkout credentials. GitHub Actions are pinned to full commit SHAs, base images and the Dockerfile frontend are pinned by tag + multi-arch digest (Dependabot is configured to propose updates), `govulncheck` runs on every push/PR, and the Docker job smoke-tests the image with a read-only root filesystem, dropped capabilities and a non-root UID. Alpine `apk` packages are still resolved from the pinned Alpine branch at build time, so rebuild periodically to pick up their security updates.
+- **What is not covered:** single-admin/password-only (no 2FA/OIDC), no application-level encryption of report contents (HTTPS is the transport control), no signed release keys beyond the hub-served SHA-256 manifest (which shares trust with the HTTPS server), and logs are process-local. If the hub VM dies, nothing alerts you (alert connectors are deferred); use an external uptime check on `/healthz`.
 - **Data sent:** CPU/memory/disk percentages and totals, 1-minute load, uptime, core count, hostname, OS/kernel/arch, and the top five processes by CPU and by memory (name, PID, CPU%, RSS). No command lines, environment variables or files.
 
 ## API overview
@@ -432,7 +438,7 @@ make build                             # cross-compiles embedded agents + builds
 make run                               # http://localhost:8080 with ADMIN_PASSWORD=dev-admin-password-123
 ```
 
-`make run` uses `ADMIN_PASSWORD=dev-admin-password-123` by default; override it with your own environment if you like. In a second terminal, create a machine in the dashboard and run the generated command against `http://localhost:8080`, or run an agent manually with a config file (the enrollment key still comes from the dashboard).
+`make run` uses `ADMIN_PASSWORD=dev-admin-password-123` by default and binds to `127.0.0.1:8080` so that development password is not exposed on your network; override either with your own environment if you like (for example `LISTEN_ADDR=0.0.0.0:8080` to reach it from another machine). In a second terminal, create a machine in the dashboard and run the generated command against `http://localhost:8080`, or run an agent manually with a config file (the enrollment key still comes from the dashboard).
 
 ### Demo data and screenshots
 

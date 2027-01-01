@@ -219,15 +219,23 @@ func (c *Config) validate() error {
 	return nil
 }
 
+// configOwnerAllowed reports whether a config file owner is acceptable.
+// The config can hold the single-use enrollment key, so it must belong to
+// root (for the system-wide /etc/vitals install) or to the user running the
+// agent; another unprivileged user could redirect the agent to a different hub.
+func configOwnerAllowed(uid, euid int) bool {
+	return uid == 0 || uid == euid
+}
+
 func readConfigFile(path string) (map[string]string, error) {
+	// Open first and validate the opened file descriptor with fstat, so the
+	// type, permission, ownership and size checks apply to the same file that
+	// is read (no stat/open TOCTOU window where the path could be swapped).
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	// Check permissions on the opened file descriptor, not on a prior stat of
-	// the path, so swapping the path to a different file between the check
-	// and the read cannot bypass it.
 	info, err := f.Stat()
 	if err != nil {
 		return nil, err
@@ -240,6 +248,9 @@ func readConfigFile(path string) (map[string]string, error) {
 	// group/world write permission.
 	if perm := info.Mode().Perm(); perm&0o007 != 0 || perm&0o022 != 0 {
 		return nil, fmt.Errorf("config file %s has overly open permissions (%04o); run: chmod 600 %s (or 640 for a root:vitals system config)", path, perm, path)
+	}
+	if uid, ok := fileOwner(info); ok && !configOwnerAllowed(uid, os.Geteuid()) {
+		return nil, fmt.Errorf("config file %s is owned by uid %d; it must be owned by root or the agent user (uid %d)", path, uid, os.Geteuid())
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
 	if err != nil {
